@@ -179,6 +179,13 @@ CI on `4be88790` (run
 | SQLProxy end-to-end (MySQL 8 + two nodes) | success |
 | `ipfssynckvtest (arm64)` (root driver matrix) | failure |
 
+Re-run on `0006655d` (Test run
+[46261040427](https://github.com/IceFireDB/IceFireDB/actions/runs/46261040427)): **44/44 jobs
+success, 0 failures** — including `ipfssynckvtest`, which confirms the earlier red was flaky
+rather than a regression. Build run
+[46261040423](https://github.com/IceFireDB/IceFireDB/actions/runs/46261040423) is green too, and
+PR #1070 now reports `mergeable: true, mergeable_state: clean` with 12 commits.
+
 The single failure is the root module's `DRIVER=ipfs-synckv` matrix entry, which this change does
 not touch (no root code, `go.mod`, `go.sum` or `vendor/` change) and which fails the same way on
 unrelated Dependabot PRs (e.g. run `43551479000`, `43429100761`). It is the same environment
