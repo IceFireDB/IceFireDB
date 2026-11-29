@@ -55,6 +55,10 @@ type sqlClassification struct {
 	// Write reports that at least one statement changes data and therefore has
 	// to be replicated.
 	Write bool
+	// DDL reports that the single statement is a schema change. MySQL commits an open
+	// transaction before executing it, so the proxy has to publish the buffered writes
+	// first and the DDL separately.
+	DDL bool
 }
 
 // replicated reports whether the batch must be published to peers.
@@ -92,7 +96,7 @@ var (
 	writeKeywords = map[string]struct{}{
 		"INSERT": {}, "UPDATE": {}, "DELETE": {}, "REPLACE": {},
 		"CREATE": {}, "ALTER": {}, "DROP": {}, "TRUNCATE": {}, "RENAME": {},
-		"GRANT": {}, "REVOKE": {}, "LOAD": {},
+		"LOAD": {},
 	}
 
 	adminKeywords = map[string]struct{}{
@@ -119,6 +123,11 @@ func classifySQL(sql string) sqlClassification {
 		if classifyStatement(stmt) == sqlKindWrite {
 			c.Write = true
 			c.Kind = sqlKindWrite
+			// DDL only changes the transaction state machine when it is the whole
+			// query; a batch is refused by MySQL before it can do anything.
+			if len(stmts) == 1 {
+				c.DDL = isDDLStatement(stmt)
+			}
 			break
 		}
 	}
@@ -152,6 +161,39 @@ func classifyStatement(stmt string) sqlKind {
 		}
 		return sqlKindAdmin
 	}
+
+	// DCL and server-wide SET change node-local or account state; they are not data
+	// writes and must never be replayed on a peer.
+	switch first {
+	case "GRANT", "REVOKE":
+		return sqlKindAdmin
+	case "SET":
+		if isGlobalSet(stmt) {
+			return sqlKindAdmin
+		}
+		return sqlKindSession
+	case "CREATE", "DROP":
+		if second == "TEMPORARY" {
+			// A temporary table lives on one upstream connection and is dropped when
+			// the session ends; replicating it would create it on a different peer
+			// connection or shadow a real table there.
+			return sqlKindSession
+		}
+		if isAccountDDL(second) {
+			return sqlKindAdmin
+		}
+		return sqlKindWrite
+	case "ALTER":
+		if isAccountDDL(second) || second == "INSTANCE" {
+			return sqlKindAdmin
+		}
+		return sqlKindWrite
+	case "RENAME":
+		if second == "USER" {
+			return sqlKindAdmin
+		}
+		return sqlKindWrite
+	}
 	if _, ok := readKeywords[first]; ok {
 		return sqlKindRead
 	}
@@ -165,6 +207,58 @@ func classifyStatement(stmt string) sqlKind {
 		return sqlKindAdmin
 	}
 	return sqlKindUnknown
+}
+
+// isAccountDDL reports whether the object of a CREATE/DROP/ALTER statement is an
+// account or server object rather than application data.
+func isAccountDDL(second string) bool {
+	switch second {
+	case "USER", "ROLE", "SERVER", "TABLESPACE", "LOGFILE", "RESOURCE":
+		return true
+	}
+	return false
+}
+
+// isGlobalSet reports whether a SET statement targets server-wide variables. Those are
+// node-local state, not session state, and a read-only tenant must not run them.
+func isGlobalSet(stmt string) bool {
+	i := skipIgnorable(stmt, 0)
+	_, next := readWord(stmt, i)
+	if next < 0 {
+		return false
+	}
+	i = skipIgnorable(stmt, next)
+	if i < 0 || i >= len(stmt) {
+		return false
+	}
+	if stmt[i] == '@' {
+		for i < len(stmt) && stmt[i] == '@' {
+			i++
+		}
+	}
+	word, _ := readWord(stmt, i)
+	switch word {
+	case "GLOBAL", "PERSIST", "PERSIST_ONLY":
+		return true
+	}
+	return false
+}
+
+// isDDLStatement reports whether a single write statement is a schema change. MySQL
+// commits the current transaction before executing one.
+func isDDLStatement(stmt string) bool {
+	first, second := leadingKeywords(stmt)
+	switch first {
+	case "CREATE", "DROP":
+		return second != "TEMPORARY" && !isAccountDDL(second)
+	case "ALTER":
+		return !isAccountDDL(second) && second != "INSTANCE"
+	case "RENAME":
+		return second != "USER"
+	case "TRUNCATE":
+		return true
+	}
+	return false
 }
 
 // leadingKeywords returns the first two keywords of a statement, skipping leading
@@ -236,6 +330,9 @@ func splitStatements(sql string) []string {
 // skipIgnorable skips whitespace and comments. It returns len(s) at the end of the
 // input, and -1 for an unterminated block comment.
 func skipIgnorable(s string, i int) int {
+	if i < 0 {
+		return -1
+	}
 	for i < len(s) {
 		switch {
 		case isSpace(s[i]):
@@ -366,6 +463,45 @@ func skipBalanced(s string, i int) int {
 		}
 	}
 	return -1
+}
+
+// identifiers returns every identifier-like word in a statement, lower-cased, skipping
+// quoted literals, quoted identifiers and comments. It is used to match statement text
+// against the session's temporary table names.
+func identifiers(statement string) []string {
+	var out []string
+	for i := 0; i < len(statement); {
+		switch {
+		case statement[i] == '\'' || statement[i] == '"':
+			i = skipQuoted(statement, i)
+		case statement[i] == '`':
+			end := skipQuoted(statement, i)
+			if end > i+1 {
+				out = append(out, strings.ToLower(statement[i+1:end-1]))
+			}
+			i = end
+		case statement[i] == '-' && i+1 < len(statement) && statement[i+1] == '-' &&
+			(i+2 == len(statement) || isSpace(statement[i+2])):
+			i = skipLineComment(statement, i)
+		case statement[i] == '#':
+			i = skipLineComment(statement, i)
+		case statement[i] == '/' && i+1 < len(statement) && statement[i+1] == '*':
+			next := skipBlockComment(statement, i)
+			if next < 0 {
+				return out
+			}
+			i = next
+		case isWordChar(statement[i]):
+			start := i
+			for i < len(statement) && isWordChar(statement[i]) {
+				i++
+			}
+			out = append(out, strings.ToLower(statement[start:i]))
+		default:
+			i++
+		}
+	}
+	return out
 }
 
 // skipQuoted skips a quoted run starting at the quote character at i and returns

@@ -20,12 +20,26 @@ func TestClassifyStatement(t *testing.T) {
 		{"DESC t", sqlKindRead},
 		{"SET NAMES utf8mb4", sqlKindSession},
 		{"SET autocommit = 0", sqlKindSession},
+		{"SET NAMES utf8mb4", sqlKindSession},
+		{"SET @@SESSION.sql_mode = 'STRICT_TRANS_TABLES'", sqlKindSession},
+		{"SET GLOBAL max_connections = 10", sqlKindAdmin},
+		{"SET @@GLOBAL.max_connections = 10", sqlKindAdmin},
+		{"SET PERSIST max_connections = 10", sqlKindAdmin},
+		{"GRANT SELECT ON db.* TO u", sqlKindAdmin},
+		{"REVOKE SELECT ON db.* FROM u", sqlKindAdmin},
+		{"CREATE USER u IDENTIFIED BY 'p'", sqlKindAdmin},
+		{"ALTER USER u IDENTIFIED BY 'p'", sqlKindAdmin},
+		{"DROP USER u", sqlKindAdmin},
+		{"RENAME USER a TO b", sqlKindAdmin},
+		{"CREATE TEMPORARY TABLE t (id INT)", sqlKindSession},
+		{"DROP TEMPORARY TABLE t", sqlKindSession},
 		{"USE db1", sqlKindSession},
 		{"INSERT INTO t VALUES (1)", sqlKindWrite},
 		{"update t set a = 1", sqlKindWrite},
 		{"DELETE FROM t", sqlKindWrite},
 		{"REPLACE INTO t VALUES (1)", sqlKindWrite},
 		{"CREATE TABLE t (a int)", sqlKindWrite},
+		{"CREATE DATABASE db2", sqlKindWrite},
 		{"/* ALERT was never a keyword */ ALTER TABLE t ADD COLUMN b int", sqlKindWrite},
 		{"DROP TABLE t", sqlKindWrite},
 		{"TRUNCATE t", sqlKindWrite},
@@ -84,6 +98,51 @@ func TestClassifySQLBatch(t *testing.T) {
 		if got.Kind != c.wantKind || got.Count != c.wantCount || got.Write != c.wantWrite {
 			t.Errorf("%s: classifySQL(%q) = {%v %d %v}, want {%v %d %v}",
 				c.name, c.sql, got.Kind, got.Count, got.Write, c.wantKind, c.wantCount, c.wantWrite)
+		}
+	}
+}
+
+func TestClassifySQLMarksDDL(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE TABLE t (id INT)",
+		"ALTER TABLE t ADD COLUMN b INT",
+		"DROP TABLE t",
+		"TRUNCATE TABLE t",
+		"RENAME TABLE a TO b",
+	} {
+		if cls := classifySQL(sql); !cls.DDL || !cls.Write {
+			t.Errorf("classifySQL(%q) = %+v, want a DDL write", sql, cls)
+		}
+	}
+	for _, sql := range []string{
+		"INSERT INTO t VALUES (1)",
+		"GRANT SELECT ON db.* TO u",
+		"CREATE TEMPORARY TABLE t (id INT)",
+	} {
+		if cls := classifySQL(sql); cls.DDL {
+			t.Errorf("classifySQL(%q) marked as DDL, want not DDL", sql)
+		}
+	}
+}
+
+func TestTableNamesAfterWords(t *testing.T) {
+	cases := map[string][]string{
+		"CREATE TEMPORARY TABLE tt (id INT)":                 {"tt"},
+		"CREATE TEMPORARY TABLE IF NOT EXISTS `T2` (id INT)": {"t2"},
+		"DROP TEMPORARY TABLE IF EXISTS a, b":                {"a", "b"},
+		"DROP TEMPORARY TABLE db.tt":                         {"tt"},
+		"CREATE TEMPORARY TABLE tt (id INT) ENGINE=InnoDB":   {"tt"},
+	}
+	for stmt, want := range cases {
+		got := tableNamesAfterWords(stmt, 3)
+		if len(got) != len(want) {
+			t.Errorf("tableNamesAfterWords(%q) = %v, want %v", stmt, got, want)
+			continue
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("tableNamesAfterWords(%q) = %v, want %v", stmt, got, want)
+			}
 		}
 	}
 }

@@ -167,6 +167,8 @@ func (m *mysqlProxy) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		sample("kind", messageKindTxn, stats.appliedTxn.Load()))
 	writeCounter(&b, "sqlproxy_replication_apply_failed_total", "Inbound replication messages that failed to apply.",
 		sample("kind", "all", stats.applyFailed.Load()))
+	writeCounter(&b, "sqlproxy_replication_skipped_total", "Writes kept local because they target session-local state (temporary tables).",
+		sample("reason", "session_local", stats.sessionLocal.Load()))
 
 	b.WriteString("# HELP sqlproxy_replication_rejected_total Inbound messages or statements rejected before execution.\n")
 	b.WriteString("# TYPE sqlproxy_replication_rejected_total counter\n")
@@ -182,6 +184,7 @@ func (m *mysqlProxy) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		{rejectIllegal, stats.rejectedIllegal.Load()},
 		{rejectDuplicate, stats.rejectedDuplicate.Load()},
 		{rejectReplicationRole, stats.rejectedRole.Load()},
+		{rejectStale, stats.rejectedStale.Load()},
 	} {
 		fmt.Fprintf(&b, "sqlproxy_replication_rejected_total{reason=%q} %d\n", entry.reason, entry.value)
 	}

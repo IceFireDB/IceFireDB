@@ -12,6 +12,7 @@ const (
 	rejectIllegal         = "illegal_statement"
 	rejectDuplicate       = "duplicate"
 	rejectReplicationRole = "role"
+	rejectStale           = "stale"
 )
 
 // counters are the process-wide replication and connection counters. They are
@@ -25,6 +26,9 @@ type counters struct {
 	appliedSQL     atomic.Uint64
 	appliedTxn     atomic.Uint64
 	applyFailed    atomic.Uint64
+	// sessionLocal counts writes skipped because they target a session-local
+	// temporary table rather than replicated data.
+	sessionLocal atomic.Uint64
 
 	rejectedReadonly  atomic.Uint64
 	rejectedMalformed atomic.Uint64
@@ -34,6 +38,7 @@ type counters struct {
 	rejectedIllegal   atomic.Uint64
 	rejectedDuplicate atomic.Uint64
 	rejectedRole      atomic.Uint64
+	rejectedStale     atomic.Uint64
 }
 
 var stats counters
@@ -59,6 +64,8 @@ func recordApplied(kind string) {
 
 func recordApplyFailed() { stats.applyFailed.Add(1) }
 
+func recordSessionLocalSkipped() { stats.sessionLocal.Add(1) }
+
 // recordRejected counts a rejected statement or message by reason.
 func recordRejected(reason string) {
 	switch reason {
@@ -76,6 +83,8 @@ func recordRejected(reason string) {
 		stats.rejectedDuplicate.Add(1)
 	case rejectReplicationRole:
 		stats.rejectedRole.Add(1)
+	case rejectStale:
+		stats.rejectedStale.Add(1)
 	default:
 		stats.rejectedMalformed.Add(1)
 	}

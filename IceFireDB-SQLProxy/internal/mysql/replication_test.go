@@ -102,15 +102,90 @@ func TestCommitWithoutBeginIsNotAReplicationBatch(t *testing.T) {
 	}
 }
 
-func TestBeginDiscardsUncommittedBuffer(t *testing.T) {
+// TestBeginCommitsOpenBatch pins MySQL's rule that BEGIN (or START TRANSACTION)
+// implicitly commits any transaction that is already open. Dropping the first batch
+// would lose a write the local server has already committed.
+func TestBeginCommitsOpenBatch(t *testing.T) {
 	h, got := newTestHandle(roleAdmin)
 	run(t, h, "BEGIN", "INSERT INTO t VALUES (1)", "BEGIN", "INSERT INTO t VALUES (2)", "COMMIT")
 
-	if len(*got) != 1 {
-		t.Fatalf("published %d messages, want 1", len(*got))
+	if len(*got) != 2 {
+		t.Fatalf("published %d messages, want 2 batches", len(*got))
 	}
-	if got := (*got)[0].Statements; len(got) != 1 || got[0] != "INSERT INTO t VALUES (2)" {
-		t.Fatalf("statements = %v, want only the second transaction's write", got)
+	if msg := (*got)[0]; msg.Kind != messageKindTxn || len(msg.Statements) != 1 || msg.Statements[0] != "INSERT INTO t VALUES (1)" {
+		t.Fatalf("first batch = %+v, want the implicitly committed INSERT 1", msg)
+	}
+	if msg := (*got)[1]; msg.Kind != messageKindTxn || len(msg.Statements) != 1 || msg.Statements[0] != "INSERT INTO t VALUES (2)" {
+		t.Fatalf("second batch = %+v, want the committed INSERT 2", msg)
+	}
+}
+
+func TestAutocommitOffBuffersUntilCommit(t *testing.T) {
+	h, got := newTestHandle(roleAdmin)
+	h.session.autocommitOff = true
+	run(t, h, "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)")
+	if len(*got) != 0 {
+		t.Fatalf("published %d messages while autocommit was off, want 0", len(*got))
+	}
+	run(t, h, "COMMIT")
+	if len(*got) != 1 || (*got)[0].Kind != messageKindTxn {
+		t.Fatalf("published %+v, want one txn batch", *got)
+	}
+}
+
+func TestRollbackToSavepointTruncatesBatch(t *testing.T) {
+	h, got := newTestHandle(roleAdmin)
+	run(t, h,
+		"BEGIN",
+		"INSERT INTO t VALUES (1)",
+		"SAVEPOINT s1",
+		"INSERT INTO t VALUES (2)",
+		"ROLLBACK TO SAVEPOINT s1",
+		"INSERT INTO t VALUES (3)",
+		"COMMIT",
+	)
+	if len(*got) != 1 {
+		t.Fatalf("published %d messages, want one batch", len(*got))
+	}
+	want := []string{"INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (3)"}
+	if have := (*got)[0].Statements; len(have) != len(want) {
+		t.Fatalf("statements = %v, want %v", have, want)
+	} else {
+		for i := range want {
+			if have[i] != want[i] {
+				t.Fatalf("statements = %v, want %v", have, want)
+			}
+		}
+	}
+}
+
+func TestTempTableWritesStayLocal(t *testing.T) {
+	h, got := newTestHandle(roleAdmin)
+	run(t, h,
+		"CREATE TEMPORARY TABLE tt (id INT PRIMARY KEY)",
+		"INSERT INTO tt VALUES (1)",
+		"UPDATE tt SET id = 2",
+		"DROP TEMPORARY TABLE tt",
+	)
+	if len(*got) != 0 {
+		t.Fatalf("published %d messages for session-local temporary tables, want 0", len(*got))
+	}
+	if stats.sessionLocal.Load() == 0 {
+		t.Fatal("session-local skips were not counted")
+	}
+}
+
+func TestDDLFlushesCommittedBatchFirst(t *testing.T) {
+	h, got := newTestHandle(roleAdmin)
+	run(t, h, "BEGIN", "INSERT INTO t VALUES (1)", "CREATE TABLE u (id INT)")
+	if len(*got) != 2 {
+		t.Fatalf("published %d messages, want a txn batch and the DDL", len(*got))
+	}
+	if (*got)[0].Kind != messageKindTxn || (*got)[1].Kind != messageKindSQL {
+		t.Fatalf("message kinds = %q/%q, want txn/sql", (*got)[0].Kind, (*got)[1].Kind)
+	}
+	if h.session.inTx || len(h.session.buffer) != 0 {
+		t.Fatal("DDL should have cleared the buffered transaction")
 	}
 }
 
