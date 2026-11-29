@@ -27,10 +27,13 @@ type (
 	LogFunc func(format string, args ...any)
 
 	Pool struct {
-		logFunc          LogFunc
-		minAlive         int
-		maxAlive         int
-		maxIdle          int
+		logFunc  LogFunc
+		minAlive int
+		maxAlive int
+		maxIdle  int
+		// dbName is the database the pool was configured with. Checkout resets a
+		// reused connection to it so a previous tenant's USE cannot leak across.
+		dbName           string
 		idleCloseTimeout Timestamp
 		idlePingTimeout  Timestamp
 		connect          func() (*Conn, error)
@@ -108,6 +111,7 @@ func NewPool(
 		minAlive: minAlive,
 		maxAlive: maxAlive,
 		maxIdle:  maxIdle,
+		dbName:   dbName,
 
 		idleCloseTimeout: Timestamp(math.Ceil(DefaultIdleTimeout.Seconds())),
 		idlePingTimeout:  Timestamp(math.Ceil(MaxIdleTimeoutWithoutPing.Seconds())),
@@ -166,6 +170,11 @@ func (pool *Pool) stopping() bool {
 	default:
 		return false
 	}
+}
+
+// DBName returns the database the pool creates connections for.
+func (pool *Pool) DBName() string {
+	return pool.dbName
 }
 
 func (pool *Pool) GetStats(stats *ConnectionStats) {

@@ -266,6 +266,28 @@ func (c *Conn) FieldList(table string, wildcard string) ([]*Field, error) {
 	}
 }
 
+// ResetConnection asks the server to reset session state without closing the
+// connection: open transactions are rolled back, temporary tables are dropped, user
+// variables and sql_mode return to their defaults, and prepared statements are
+// released. It is what makes a pooled upstream connection safe to hand to the next
+// tenant. MySQL 5.7.3+ implements COM_RESET_CONNECTION; older servers return an error
+// and the caller falls back to explicit resets.
+func (c *Conn) ResetConnection() error {
+	if err := c.writeCommand(COM_RESET_CONNECTION); err != nil {
+		return errors.Trace(err)
+	}
+	if _, err := c.readOK(); err != nil {
+		return errors.Trace(err)
+	}
+
+	// The server resets the session, but it does not reselect the default database
+	// or the charset. Drop the cached values so the next UseDB/SetCharset really
+	// sends the command instead of short-circuiting on a stale cache.
+	c.db = ""
+	c.charset = ""
+	return nil
+}
+
 func (c *Conn) SetAutoCommit(n bool) error {
 	if n && !c.IsAutoCommit() {
 		if _, err := c.exec("SET AUTOCOMMIT = 1"); err != nil {

@@ -194,7 +194,7 @@ func (m *mysqlProxy) popConn(pool *client.Pool) (*client.Conn, error) {
 		cancel()
 		if err != nil {
 			lastErr = err
-		} else if err := prepareConn(mysqlConn); err != nil {
+		} else if err := prepareConn(mysqlConn, pool.DBName()); err != nil {
 			lastErr = err
 			_ = mysqlConn.Close()
 		} else {
@@ -215,22 +215,40 @@ func (m *mysqlProxy) popConn(pool *client.Pool) (*client.Conn, error) {
 }
 
 // prepareConn brings a pooled connection back to the state a fresh client expects.
-func prepareConn(conn *client.Conn) error {
-	if err := conn.Ping(); err != nil {
-		return err
-	}
-	if conn.IsInTransaction() {
-		if err := conn.Rollback(); err != nil {
+// COM_RESET_CONNECTION does it in one round trip and also clears session state that
+// explicit resets cannot reach — user variables, sql_mode, temporary tables and the
+// current database — so one tenant can never inherit another tenant's session. Older
+// MySQL releases that do not implement the command fall back to the explicit resets.
+func prepareConn(conn *client.Conn, dbName string) error {
+	if err := conn.ResetConnection(); err != nil {
+		if conn.IOErr() != nil {
 			return err
 		}
-	}
-	if !conn.IsAutoCommit() {
-		if err := conn.SetAutoCommit(true); err != nil {
+		// Not supported (or a transient server error): reset what we can see.
+		if err := conn.Ping(); err != nil {
 			return err
 		}
+		if conn.IsInTransaction() {
+			if err := conn.Rollback(); err != nil {
+				return err
+			}
+		}
+		if !conn.IsAutoCommit() {
+			if err := conn.SetAutoCommit(true); err != nil {
+				return err
+			}
+		}
+		if conn.GetCharset() != mysql.DEFAULT_CHARSET {
+			if err := conn.SetCharset(mysql.DEFAULT_CHARSET); err != nil {
+				return err
+			}
+		}
 	}
-	if conn.GetCharset() != mysql.DEFAULT_CHARSET {
-		if err := conn.SetCharset(mysql.DEFAULT_CHARSET); err != nil {
+	// COM_RESET_CONNECTION does not restore the default database, so always select
+	// the pool's configured schema after the reset. This is the guarantee that a
+	// previous tenant's USE cannot leak into the next one.
+	if dbName != "" {
+		if err := conn.UseDB(dbName); err != nil {
 			return err
 		}
 	}
