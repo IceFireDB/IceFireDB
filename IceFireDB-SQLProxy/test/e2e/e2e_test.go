@@ -112,6 +112,51 @@ func TestReplicationEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("autocommit=0 rollback does not reach the peer", func(t *testing.T) {
+		conn := dial(t, nodeA.proxyAddr)
+		defer conn.Close()
+
+		mustExec(t, conn, "SET autocommit=0")
+		mustExec(t, conn, "INSERT INTO t (id, v) VALUES (20, 'autocommit-rolled-back')")
+		mustExec(t, conn, "ROLLBACK")
+		mustExec(t, conn, "SET autocommit=1")
+
+		time.Sleep(2 * time.Second)
+		if rowExists(t, mysqlAddr, schemaB, 20) {
+			t.Fatal("a write rolled back under autocommit=0 was replicated")
+		}
+	})
+
+	t.Run("autocommit=0 commit does reach the peer", func(t *testing.T) {
+		conn := dial(t, nodeA.proxyAddr)
+		defer conn.Close()
+
+		mustExec(t, conn, "SET autocommit=0")
+		mustExec(t, conn, "INSERT INTO t (id, v) VALUES (21, 'autocommit-committed')")
+		mustExec(t, conn, "COMMIT")
+		mustExec(t, conn, "SET autocommit=1")
+
+		waitForRow(t, mysqlAddr, schemaB, 21, "autocommit-committed")
+	})
+
+	t.Run("savepoint rollback does not reach the peer", func(t *testing.T) {
+		conn := dial(t, nodeA.proxyAddr)
+		defer conn.Close()
+
+		mustExec(t, conn, "BEGIN")
+		mustExec(t, conn, "INSERT INTO t (id, v) VALUES (22, 'before-savepoint')")
+		mustExec(t, conn, "SAVEPOINT s1")
+		mustExec(t, conn, "INSERT INTO t (id, v) VALUES (23, 'rolled-back-to-savepoint')")
+		mustExec(t, conn, "ROLLBACK TO SAVEPOINT s1")
+		mustExec(t, conn, "COMMIT")
+
+		waitForRow(t, mysqlAddr, schemaB, 22, "before-savepoint")
+		time.Sleep(2 * time.Second)
+		if rowExists(t, mysqlAddr, schemaB, 23) {
+			t.Fatal("a write rolled back to a savepoint was replicated")
+		}
+	})
+
 	t.Run("readonly tenant cannot write", func(t *testing.T) {
 		conn := dialAs(t, nodeA.proxyAddr, readonlyTenant, readonlyTenantP)
 		defer conn.Close()
@@ -276,6 +321,7 @@ p2p:
   nodeHostIp: "127.0.0.1"
   nodeHostPort: 0
   authToken: "%s"
+  disablePublicDiscovery: true
   bootstrapPeers: %s
 `,
 		proxyPort, debugPort,

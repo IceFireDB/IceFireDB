@@ -46,6 +46,9 @@ p2p:
   serviceDiscoverMode: "advertise"
   nodeHostIp: "127.0.0.1"
   nodeHostPort: 0
+  # Keep a private trial off the public IPFS DHT. For a real cluster, list the
+  # peers under bootstrapPeers (or set this and use an out-of-band dial).
+  disablePublicDiscovery: true
   # Shared HMAC-SHA256 secret used to authenticate replicated writes. Leave it
   # unset only for a private trial: without it any peer that joins the topic can
   # execute writes on this node.

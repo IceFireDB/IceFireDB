@@ -45,11 +45,12 @@ func initP2P(m *mysqlProxy) {
 		logrus.Warn("p2p.allowedPeers is not configured: every peer that joins the topic is accepted")
 	}
 
-	// Configured peers mean a private network: discovery through the public DHT is
-	// skipped, which keeps private clusters off the public network and makes startup
-	// deterministic.
+	// Configured peers or disablePublicDiscovery mean a private network: discovery
+	// through the public DHT is skipped, which keeps private clusters off the public
+	// network and makes startup deterministic.
+	bootstrap := len(cfg.BootstrapPeers) == 0 && !cfg.DisablePublicDiscovery
 	opts := p2p.Options{
-		Bootstrap: len(cfg.BootstrapPeers) == 0,
+		Bootstrap: bootstrap,
 		Peers:     cfg.BootstrapPeers,
 	}
 

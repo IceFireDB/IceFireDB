@@ -72,6 +72,10 @@ type P2PS struct {
 	// BootstrapPeers lists multiaddrs to dial at startup. When set, public DHT
 	// discovery is disabled and the listed peers are the only way in.
 	BootstrapPeers []string `yaml:"bootstrapPeers"`
+	// DisablePublicDiscovery turns off the public IPFS DHT even when no
+	// BootstrapPeers are configured. Use it for a single-node private deployment,
+	// or when peers learn each other through an out-of-band mechanism.
+	DisablePublicDiscovery bool `yaml:"disablePublicDiscovery"`
 }
 
 func init() {
