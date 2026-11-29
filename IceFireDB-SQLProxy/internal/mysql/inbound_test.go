@@ -3,6 +3,7 @@ package mysql
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const testToken = "s3cr3t"
@@ -151,6 +152,22 @@ func TestInboundDropsDuplicateMessage(t *testing.T) {
 	}
 	if _, _, err := p.accept("peer-a", signedPayload(t, "", roleAdmin, "INSERT INTO t VALUES (3)")); err != nil {
 		t.Fatalf("fresh message refused: %v", err)
+	}
+}
+
+func TestInboundRejectsReplayedSignedMessage(t *testing.T) {
+	for _, delta := range []time.Duration{-time.Hour, time.Hour} {
+		msg := newReplicationMessage(messageKindSQL, roleAdmin, []string{"INSERT INTO t VALUES (1)"})
+		msg.SentAt = time.Now().Add(delta).UnixNano()
+		msg.sign(testToken)
+		payload, err := msg.encode()
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		p := newTestPolicy(testToken, nil)
+		if _, reason, err := p.accept("peer-a", payload); err == nil || reason != rejectStale {
+			t.Errorf("sent at %s: reason=%q err=%v, want %q", delta, reason, err, rejectStale)
+		}
 	}
 }
 

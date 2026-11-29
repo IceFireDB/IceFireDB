@@ -3,7 +3,20 @@ package mysql
 import (
 	"errors"
 	"fmt"
+	"time"
 )
+
+// maxReplicationClockSkew bounds how old (or how far in the future) a signed message
+// may be. Replication has no catch-up, so a message delayed by more than this would
+// have been lost anyway; the window only exists to make replays harmless.
+const maxReplicationClockSkew = 15 * time.Minute
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
 
 // inboundPolicy decides whether a message that arrived on a topic may be executed on
 // this node. Without one, any peer that knows the topic name can run arbitrary SQL
@@ -66,6 +79,14 @@ func (p *inboundPolicy) accept(sender string, payload []byte) (*replicationMessa
 	} else {
 		if err := msg.verify(p.authToken); err != nil {
 			return nil, rejectSignature, err
+		}
+		// A signed envelope carries SentAt, so a captured message cannot be replayed
+		// forever. The de-duplication ring is only a second, short-window defence.
+		if p.authToken != "" {
+			if msg.SentAt == 0 || absDuration(time.Since(time.Unix(0, msg.SentAt))) > maxReplicationClockSkew {
+				return nil, rejectStale, fmt.Errorf("message %s sent at %s is outside the %s replay window",
+					msg.ID, time.Unix(0, msg.SentAt).UTC().Format(time.RFC3339Nano), maxReplicationClockSkew)
+			}
 		}
 		if msg.Role != p.role {
 			return nil, rejectReplicationRole, fmt.Errorf("message role %q does not match topic role %q", msg.Role, p.role)

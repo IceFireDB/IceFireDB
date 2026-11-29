@@ -43,10 +43,8 @@ func Run(ctx context.Context) error {
 
 	logrus.Infof("IceFireDB-SQLProxy %s serving MySQL protocol on %s", Version, cfg.Server.Addr)
 
-	if cfg.P2P.Enable {
-		initP2P(ms)
-	}
-
+	// Start the debug endpoints before p2p: p2p bring-up can block on DHT
+	// advertising, and an operator (or a test) needs /healthz while it does.
 	stopObservability, err := startObservability(ms)
 	if err != nil {
 		// Observability is not worth refusing to serve for.
@@ -54,6 +52,10 @@ func Run(ctx context.Context) error {
 		stopObservability = func() {}
 	}
 	defer stopObservability()
+
+	if cfg.P2P.Enable {
+		initP2P(ms)
+	}
 
 	// Closing the listener is what unblocks Accept; it happens on cancellation and must
 	// not be repeated by the deferred cleanup.
@@ -88,13 +90,15 @@ func Run(ctx context.Context) error {
 			}
 			continue
 		}
+		// Register before the goroutine starts so drain cannot observe a zero
+		// WaitGroup count while a just-accepted connection is still starting.
+		ms.trackConn(conn)
 		go ms.serveConn(conn)
 	}
 }
 
 // serveConn applies the configured deadlines and runs one client connection.
 func (m *mysqlProxy) serveConn(c net.Conn) {
-	m.trackConn(c)
 	defer m.untrackConn(c)
 
 	cfg := config.Get().Server

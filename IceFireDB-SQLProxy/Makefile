@@ -35,9 +35,9 @@ e2e:
 	go test -tags $(E2E_TAGS) -count=1 -timeout 20m ./test/e2e/...
 
 # The build context is the repository root, because this directory has no go.mod of its
-# own: `docker build -f IceFireDB-SQLProxy/Dockerfile .`
+# own. Docker resolves -f from the current directory, so the context is "..".
 docker:
-	docker build -f Dockerfile -t icefiredb/sqlproxy:$(VERSION) .
+	docker build -f Dockerfile -t icefiredb/sqlproxy:$(VERSION) ..
 
 clean:
 	rm -rf ./bin
