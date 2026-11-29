@@ -35,8 +35,12 @@ client ──COM_QUERY/COM_STMT_EXECUTE──▶ proxy A ──execute──▶ 
      the DDL is published as its own `sql` message.
 4. A write that touches a temporary table is **not** published: the table exists only on this
    node's upstream connection. `CREATE/DROP TEMPORARY TABLE` is classified as session state, the
-   names are remembered per session, and a later write mentioning one is kept local and counted
-   in `sqlproxy_replication_skipped_total{reason="session_local"}`.
+   names are remembered per session, and a later write whose target — or whose source in an
+   `INSERT … SELECT` — is one of them is kept local and counted in
+   `sqlproxy_replication_skipped_total{reason="session_local"}`. The check looks at table
+   positions only, and never at a schema-qualified reference: `INSERT INTO db.t` is the
+   permanent table even when the session also has a temporary `t` (MySQL does not resolve a
+   temporary table through a qualifier), so it is still replicated.
 5. Session statements (`SET` other than `SET GLOBAL`, `USE`, `DO`), DCL (`GRANT`, `REVOKE`,
    `CREATE/ALTER/DROP/RENAME USER`, `CREATE/DROP ROLE`) and server statements (`SET GLOBAL`,
    `SET PERSIST`, `ALTER INSTANCE`) are node-local and never published.

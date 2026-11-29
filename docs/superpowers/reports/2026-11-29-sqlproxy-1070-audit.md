@@ -116,8 +116,18 @@ e2e suite dropped to 60 s.
 ## 5. Smaller findings, same audit
 
 - **Temporary tables (#5).** `CREATE TEMPORARY TABLE` is now session state, the names are tracked
-  per session, and a write mentioning one is kept local and counted in
-  `sqlproxy_replication_skipped_total{reason="session_local"}` instead of failing on peers.
+  per session, and a write whose target (or `INSERT … SELECT` source) is one of them is kept
+  local and counted in `sqlproxy_replication_skipped_total{reason="session_local"}` instead of
+  failing on peers.
+
+  The first version of this check scanned *every* identifier in the statement, which would also
+  have skipped `INSERT INTO db.t` (the permanent table) and `UPDATE other SET t = 5` — a silent
+  divergence, the exact failure class this audit is about. It now parses table positions only
+  (`INTO`/`FROM`/`UPDATE`/`JOIN`/`TABLE`, including comma-separated lists) and ignores
+  schema-qualified references. Pinned by `TestTableRefs`, `TestTempTableMatchIsPrecise` and
+  `TestQualifiedTableIsStillReplicated`, and re-checked live: a temp-table write is not published,
+  a permanent write in the same session is published and applied, and `INSERT INTO audit.t` is
+  published even while a temporary `t` shadows it.
 - **DCL and server-wide `SET` (#7).** `GRANT`, `REVOKE`, `CREATE/ALTER/DROP/RENAME USER`,
   `CREATE/DROP ROLE`, `ALTER INSTANCE`, `SET GLOBAL|PERSIST|PERSIST_ONLY` are admin: node-local,
   refused to read-only tenants, never published.
@@ -136,8 +146,8 @@ e2e suite dropped to 60 s.
 
 | Commit | Subject |
 |---|---|
-| 1 | `fix(sqlproxy): track implicit transactions, savepoints and implicit DDL commits` |
-| 2 | `fix(sqlproxy): keep temporary-table writes on the node that owns them` |
+| 1 | `fix(sqlproxy): replicate only what the upstream actually committed` (implicit transactions, savepoints, DDL ordering, temporary tables, DCL/global SET, autocommit status) |
+| 2 | `fix(sqlproxy): isolate pooled upstream sessions per tenant` |
 | 3 | `fix(sqlproxy): isolate pooled upstream sessions per tenant` |
 | 4 | `fix(sqlproxy): classify DCL and server-wide SET as node-local` |
 | 5 | `fix(sqlproxy): keep private nodes off the public DHT` |

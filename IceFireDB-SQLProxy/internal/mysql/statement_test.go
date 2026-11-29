@@ -199,3 +199,68 @@ func TestUnterminatedBlockCommentIsNotRead(t *testing.T) {
 		t.Fatal("write followed by unterminated comment should stay a write")
 	}
 }
+func TestTableRefs(t *testing.T) {
+	cases := []struct {
+		sql  string
+		want []tableRef
+	}{
+		{"INSERT INTO t VALUES (1)", []tableRef{{name: "t"}}},
+		{"insert into `T` (a) values (1)", []tableRef{{name: "t"}}},
+		{"INSERT IGNORE INTO t (a) VALUES (1)", []tableRef{{name: "t"}}},
+		{"INSERT INTO db.t VALUES (1)", []tableRef{{name: "db", qualified: true}}},
+		{"UPDATE t SET a = 1", []tableRef{{name: "t"}}},
+		{"UPDATE db.t SET a = 1", []tableRef{{name: "db", qualified: true}}},
+		{"UPDATE a, t SET x = 1", []tableRef{{name: "a"}, {name: "t"}}},
+		{"DELETE FROM t WHERE id = 1", []tableRef{{name: "t"}}},
+		{"REPLACE INTO t VALUES (1)", []tableRef{{name: "t"}}},
+		{"INSERT INTO perm SELECT * FROM tmp", []tableRef{{name: "perm"}, {name: "tmp"}}},
+		{"UPDATE perm p JOIN tmp q ON p.id = q.id SET p.v = q.v", []tableRef{{name: "perm"}, {name: "tmp"}}},
+		{"UPDATE perm SET t = 5 WHERE id = 1", []tableRef{{name: "perm"}}},
+		{"INSERT INTO perm (t) VALUES (1)", []tableRef{{name: "perm"}}},
+		{"INSERT INTO perm VALUES ('FROM t')", []tableRef{{name: "perm"}}},
+		{"/* FROM t */ INSERT INTO perm VALUES (1)", []tableRef{{name: "perm"}}},
+	}
+	for _, c := range cases {
+		got := tableRefs(c.sql)
+		if len(got) != len(c.want) {
+			t.Errorf("tableRefs(%q) = %+v, want %+v", c.sql, got, c.want)
+			continue
+		}
+		for i := range c.want {
+			if got[i] != c.want[i] {
+				t.Errorf("tableRefs(%q) = %+v, want %+v", c.sql, got, c.want)
+			}
+		}
+	}
+}
+
+func TestTempTableMatchIsPrecise(t *testing.T) {
+	s := newSession(roleAdmin)
+	s.addTempTable("t")
+
+	for _, sql := range []string{
+		"INSERT INTO t VALUES (1)",
+		"UPDATE t SET a = 1",
+		"DELETE FROM t WHERE id = 1",
+		"INSERT INTO perm SELECT * FROM t",
+	} {
+		if !s.referencesTempTable(sql) {
+			t.Errorf("%q should be recognised as session-local", sql)
+		}
+	}
+
+	// A schema-qualified reference is the permanent table, and a column that happens to
+	// share the name is not a table at all. Replicating those is mandatory: skipping
+	// them would silently diverge from the local server.
+	for _, sql := range []string{
+		"INSERT INTO app.t VALUES (1)",
+		"UPDATE app.t SET a = 1",
+		"UPDATE perm SET t = 5 WHERE id = 1",
+		"INSERT INTO perm (t) VALUES (1)",
+		"INSERT INTO perm VALUES ('FROM t')",
+	} {
+		if s.referencesTempTable(sql) {
+			t.Errorf("%q was wrongly treated as session-local", sql)
+		}
+	}
+}

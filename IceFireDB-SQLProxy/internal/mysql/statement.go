@@ -465,19 +465,25 @@ func skipBalanced(s string, i int) int {
 	return -1
 }
 
-// identifiers returns every identifier-like word in a statement, lower-cased, skipping
-// quoted literals, quoted identifiers and comments. It is used to match statement text
-// against the session's temporary table names.
-func identifiers(statement string) []string {
-	var out []string
+// sqlToken is one word of a statement together with its byte offsets. Quoted string
+// literals are skipped; backtick-quoted identifiers are reported without the quotes.
+type sqlToken struct {
+	text  string
+	start int
+	end   int
+}
+
+// sqlTokens splits a statement into words, skipping string literals and comments.
+func sqlTokens(statement string) []sqlToken {
+	var out []sqlToken
 	for i := 0; i < len(statement); {
 		switch {
 		case statement[i] == '\'' || statement[i] == '"':
 			i = skipQuoted(statement, i)
 		case statement[i] == '`':
 			end := skipQuoted(statement, i)
-			if end > i+1 {
-				out = append(out, strings.ToLower(statement[i+1:end-1]))
+			if end > i+1 && end <= len(statement) {
+				out = append(out, sqlToken{text: strings.ToLower(statement[i+1 : end-1]), start: i, end: end})
 			}
 			i = end
 		case statement[i] == '-' && i+1 < len(statement) && statement[i+1] == '-' &&
@@ -496,12 +502,79 @@ func identifiers(statement string) []string {
 			for i < len(statement) && isWordChar(statement[i]) {
 				i++
 			}
-			out = append(out, strings.ToLower(statement[start:i]))
+			out = append(out, sqlToken{text: strings.ToLower(statement[start:i]), start: start, end: i})
 		default:
 			i++
 		}
 	}
 	return out
+}
+
+// tableKeywords introduce a table reference in the statement positions that matter for
+// a write: the target of INSERT/REPLACE, the target of UPDATE/DELETE, and any table a
+// joined or subquery reads from (a statement that reads a session-local table cannot be
+// replayed on a peer at all).
+var tableKeywords = map[string]struct{}{
+	"into": {}, "from": {}, "update": {}, "join": {}, "table": {}, "straight_join": {},
+}
+
+// tableRefs returns the table names a statement refers to, in the positions a write can
+// target. Each reference records whether it was schema-qualified: MySQL cannot resolve a
+// temporary table through a schema qualifier, so "db.t" is never the session's temporary
+// "t" even when one exists.
+func tableRefs(statement string) []tableRef {
+	tokens := sqlTokens(statement)
+	var refs []tableRef
+	for i := 0; i < len(tokens); i++ {
+		if _, ok := tableKeywords[tokens[i].text]; !ok {
+			continue
+		}
+		// A table list follows: "UPDATE a, b SET", "FROM a, b". Commas are not
+		// tokens, so the list continues while the next token is preceded by one.
+		for j := i + 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			refs = append(refs, tableRef{
+				name:      tok.text,
+				qualified: adjacentRune(statement, tok.start, -1) == '.' || adjacentRune(statement, tok.end, 1) == '.',
+			})
+			if j+1 >= len(tokens) || !commaBetween(statement, tok.end, tokens[j+1].start) {
+				break
+			}
+		}
+	}
+	return refs
+}
+
+// tableRef is one table reference of a statement.
+type tableRef struct {
+	name      string
+	qualified bool
+}
+
+// adjacentRune returns the first non-space byte walking from pos in direction dir, or 0.
+func adjacentRune(s string, pos, dir int) byte {
+	for pos >= 0 && pos < len(s) {
+		if !isSpace(s[pos]) {
+			return s[pos]
+		}
+		pos += dir
+	}
+	return 0
+}
+
+// commaBetween reports whether only whitespace and a single comma separate two offsets.
+func commaBetween(s string, from, to int) bool {
+	comma := false
+	for i := from; i < to && i < len(s); i++ {
+		switch {
+		case isSpace(s[i]):
+		case s[i] == ',' && !comma:
+			comma = true
+		default:
+			return false
+		}
+	}
+	return comma
 }
 
 // skipQuoted skips a quoted run starting at the quote character at i and returns

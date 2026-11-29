@@ -175,6 +175,18 @@ func TestTempTableWritesStayLocal(t *testing.T) {
 	}
 }
 
+// TestQualifiedTableIsStillReplicated guards the boundary of the temporary-table rule:
+// a schema-qualified reference is the permanent table, so it must be published even
+// when a temporary table of the same name exists in this session.
+func TestQualifiedTableIsStillReplicated(t *testing.T) {
+	h, got := newTestHandle(roleAdmin)
+	run(t, h, "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY)")
+	run(t, h, "INSERT INTO app.t VALUES (1)")
+	if len(*got) != 1 {
+		t.Fatalf("published %d messages, want the qualified write to be replicated", len(*got))
+	}
+}
+
 func TestDDLFlushesCommittedBatchFirst(t *testing.T) {
 	h, got := newTestHandle(roleAdmin)
 	run(t, h, "BEGIN", "INSERT INTO t VALUES (1)", "CREATE TABLE u (id INT)")

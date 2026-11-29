@@ -90,9 +90,11 @@ connection.
   open transaction before executing DDL, so the buffered writes are now published first and the
   DDL is published on its own, matching what the local server actually committed.
 - **A write against a temporary table was published and failed on every peer.** Temporary tables
-  are created on one upstream connection and never exist on a peer; writes touching them are now
-  recognised and kept local, and `CREATE/DROP TEMPORARY TABLE` is classified as session state
-  instead of a replicated write.
+  are created on one upstream connection and never exist on a peer; writes whose target (or
+  `INSERT … SELECT` source) is one of them are now kept local and counted, and
+  `CREATE/DROP TEMPORARY TABLE` is classified as session state instead of a replicated write.
+  The check only looks at table positions and ignores schema-qualified references, so a real
+  write to `db.t` is never swallowed by a temporary table that happens to share its name.
 - **One tenant's session state leaked into the next tenant.** A pooled connection handed to a new
   client could carry the previous client's `USE`, `SET sql_mode`, user variables and temporary
   tables. Checkout now issues `COM_RESET_CONNECTION` and re-selects the pool's database, falling

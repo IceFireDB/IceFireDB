@@ -71,16 +71,26 @@ func (s *session) dropTempTable(name string) {
 	delete(s.tempTables, name)
 }
 
-// referencesTempTable reports whether a statement mentions one of the session's
-// temporary tables. The match is a whole-word, case-insensitive comparison of every
-// identifier in the statement, which is conservative in the safe direction: a false
-// positive merely keeps a write local to this node.
+// referencesTempTable reports whether a write touches one of the session's temporary
+// tables, either as its target or as a source the statement reads from. Both cases
+// cannot be replayed on a peer: the table exists only on this node's upstream
+// connection, so a peer would either fail the statement or hit a permanent table that
+// the temporary one shadows here.
+//
+// Only table positions are considered, and a schema-qualified reference is never a
+// temporary table (MySQL does not resolve one through a qualifier). That keeps the
+// check from silently swallowing a real write: "INSERT INTO db.t" is replicated even
+// when the session also has a temporary "t", and a column that happens to share a
+// temporary table's name is not mistaken for one.
 func (s *session) referencesTempTable(statement string) bool {
 	if len(s.tempTables) == 0 {
 		return false
 	}
-	for _, word := range identifiers(statement) {
-		if _, ok := s.tempTables[word]; ok {
+	for _, ref := range tableRefs(statement) {
+		if ref.qualified {
+			continue
+		}
+		if _, ok := s.tempTables[ref.name]; ok {
 			return true
 		}
 	}
