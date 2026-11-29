@@ -168,6 +168,24 @@ Environment notes: `GOSUMDB=off` blocks the Go 1.27.3 toolchain download, so eve
 ran with `GOSUMDB=sum.golang.org`. `driver/ipfs-synckv` fails on `origin/main` as well
 (`already have a datastore named "badgerds"`, needs a live IPFS daemon) and is not a regression.
 
+CI on `4be88790` (run
+[46259858879](https://github.com/IceFireDB/IceFireDB/actions/runs/46259858879) / Build
+[46259858888](https://github.com/IceFireDB/IceFireDB/actions/runs/46259858888)):
+
+| Job | Result |
+|---|---|
+| Build — nosql, sqlproxy, sqlite, redis-proxy, pubsub | all success |
+| SQLProxy unit tests | success |
+| SQLProxy end-to-end (MySQL 8 + two nodes) | success |
+| `ipfssynckvtest (arm64)` (root driver matrix) | failure |
+
+The single failure is the root module's `DRIVER=ipfs-synckv` matrix entry, which this change does
+not touch (no root code, `go.mod`, `go.sum` or `vendor/` change) and which fails the same way on
+unrelated Dependabot PRs (e.g. run `43551479000`, `43429100761`). It is the same environment
+family as the local `already have a datastore named "badgerds"` failure. Follow-up: make that
+matrix job deterministic (wait for the Kubo API, or run the driver suite instead of the root
+`-tags alltest` suite).
+
 ## 8. Remaining, deliberately not changed
 
 - Replication is still best-effort: no durable outbox, no anti-entropy, no conflict resolution.
