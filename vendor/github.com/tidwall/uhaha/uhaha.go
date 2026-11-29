@@ -6,6 +6,7 @@ package uhaha
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha1"
@@ -28,14 +29,20 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/golang/snappy"
 	"github.com/gomodule/redigo/redis"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
+	"github.com/tidwall/btree"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/match"
+	"github.com/tidwall/pretty"
 	"github.com/tidwall/redcon"
 	"github.com/tidwall/redlog/v2"
 	"github.com/tidwall/rtime"
+	"github.com/tidwall/sjson"
+	"github.com/tidwall/wal"
 
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	raftleveldb "github.com/tidwall/raft-leveldb"
@@ -49,24 +56,26 @@ func Main(conf Config) {
 	confInit(&conf)
 	conf.AddService(redisService())
 
-	hclogger, log := logInit(conf)
-	tm := remoteTimeInit(conf, log)
-	dir, data := dataDirInit(conf, log)
-	m := machineInit(conf, dir, data, log)
-	tlscfg := tlsInit(conf, log)
-	svr, addr := serverInit(conf, tlscfg, log)
-	trans := transportInit(conf, tlscfg, svr, hclogger, log)
-	lstore, sstore := storeInit(conf, dir, log)
-	snaps := snapshotInit(conf, dir, m, hclogger, log)
-	ra := raftInit(conf, hclogger, m, lstore, sstore, snaps, trans, log)
+	hclogger, log := logInit(&conf)
+	tm := remoteTimeInit(&conf, log)
+	dir, data := dataDirInit(&conf, log)
+	m := machineInit(&conf, dir, data, log)
+	tlscfg := tlsInit(&conf, log)
+	svr, addr := serverInit(&conf, tlscfg, log)
+	trans := transportInit(&conf, tlscfg, svr, hclogger, log)
+	lstore, sstore := storeInit(&conf, dir, log)
+	snaps := snapshotInit(&conf, dir, m, hclogger, log)
+	ra := raftInit(&conf, hclogger, m, lstore, sstore, snaps, trans, log)
 
-	joinClusterIfNeeded(conf, ra, addr, tlscfg, log)
-	startUserServices(conf, svr, m, ra, log)
+	printExtraLogInfo(&conf, log)
+	joinClusterIfNeeded(&conf, ra, addr, tlscfg, log)
+	startUserServices(&conf, svr, m, ra, log)
 
 	go runMaintainServers(ra)
-	go runWriteApplier(conf, m, ra)
-	go runLogLoadedPoller(conf, m, ra, tlscfg, log)
-	go runTicker(conf, tm, m, ra, log)
+	go runWriteApplier(&conf, m, ra)
+	go runLogLoadedPoller(&conf, m, ra, tlscfg, log)
+	go runTicker(&conf, tm, m, ra, log)
+	go runPromotionWatcher(ra)
 
 	log.Fatal(svr.serve())
 }
@@ -76,11 +85,13 @@ const usage = `{{NAME}} version: {{VERSION}} ({{GITSHA}})
 Usage: {{NAME}} [-n id] [-a addr] [options]
 
 Basic options:
+  -v               : display version
   -h               : display help, this screen
   -a addr          : bind to address  (default: 127.0.0.1:11001)
+{{BEGIN_NODEID}}
   -n id            : node ID  (default: 1)
+{{END_NODEID}}
   -d dir           : data directory  (default: data)
-  -j addr          : leader address of a cluster to join
   -l level         : log level  (default: info) [debug,verb,info,warn,silent]
 
 Security options:
@@ -89,14 +100,32 @@ Security options:
   --auth auth      : cluster authorization, shared by all servers and clients
 
 Networking options: 
+  --join addr      : join a cluster using the leader address. This flag is 
+                     ignored if server has already been added to a cluster.
   --advertise addr : advertise address  (default: network bound address)
 
 Advanced options:
+  --nonvoter       : when used with the --join flag this server will be added as
+                     a non-voter. This flag is ignored if server has already
+                     been added to a cluster.
+{{BEGIN_SYNC}}
+  --sync           : turn on syncing data to disk after every write. This leads
+                     to slower write operations but ensures data is recoverable
+                     due to catastrophic events such as power failure.
+{{END_SYNC}}
+{{BEGIN_NOSYNC}}
   --nosync         : turn off syncing data to disk after every write. This leads
                      to faster write operations but opens up the chance for data
                      loss due to catastrophic events such as power failure.
+{{END_NOSYNC}}
+{{BEGIN_OPENREADS}}
   --openreads      : allow followers to process read commands, but with the 
                      possibility of returning stale data.
+{{END_OPENREADS}}
+{{BEGIN_NOOPENREADS}}
+  --noopenreads    : do not allow followers to process read commands. This
+                     guarantees no stale data for reads.
+{{END_NOOPENREADS}}
   --localtime      : have the raft machine time synchronized with the local
                      server rather than the public internet. This will run the 
                      risk of time shifts when the local server time is
@@ -117,6 +146,8 @@ type Config struct {
 	services  []serviceEntry     // appended by AddService
 	jsonType  reflect.Type       // used by UseJSONSnapshots
 	jsonSnaps bool               // used by UseJSONSnapshots
+	nonvoter  bool               // server should not be a voter upon joining
+	testnode  string             // set when the -t flag is used
 
 	// Name gives the server application a name. Default "uhaha-app"
 	Name string
@@ -145,12 +176,12 @@ type Config struct {
 	}
 
 	// Snapshot fires when a snapshot
-	Snapshot func(data interface{}) (Snapshot, error)
+	Snapshot func(data any) (Snapshot, error)
 
 	// Restore returns a data object that is fully restored from the previous
 	// snapshot using the input Reader. A restore operation on happens once,
 	// if needed, at the start of the application.
-	Restore func(rd io.Reader) (data interface{}, err error)
+	Restore func(rd io.Reader) (data any, err error)
 
 	// UseJSONSnapshots is a convienence field that tells the machine to use
 	// JSON as the format for all snapshots and restores. This may be good for
@@ -170,6 +201,10 @@ type Config struct {
 	// path to the directory where all the logs and snapshots are stored.
 	DataDirReady func(dir string)
 
+	// DataDirAppName is an optional directory name of the application.
+	// Default is Config.Name
+	DataDirAppName string
+
 	// LogReady is an optional callback function that fires when the logger has
 	// been initialized. The logger is can be safely used concurrently.
 	LogReady func(log Logger)
@@ -184,11 +219,11 @@ type Config struct {
 	// network connection was opened on this machine. You can accept or deny
 	// the connection, and optionally provide a client-specific context that
 	// stick around until the connection is closed with ConnClosed.
-	ConnOpened func(addr string) (context interface{}, accept bool)
+	ConnOpened func(addr string) (context any, accept bool)
 
 	// ConnClosed is an optional callback function that fires when a network
 	// connection has been closed on this machine.
-	ConnClosed func(context interface{}, addr string)
+	ConnClosed func(context any, addr string)
 
 	// ResponseFilter is and options function used to filter every response
 	// prior to send into a client connection.
@@ -204,26 +239,59 @@ type Config struct {
 	// communicates directly with this server, though the same process.
 	LocalConnector func(lconn LocalConnector)
 
-	LocalTime   bool          // default false
-	TickDelay   time.Duration // default 200ms
-	BackupPath  string        // default ""
-	InitialData interface{}   // default nil
-	NodeID      string        // default "1"
-	Addr        string        // default ":11001"
-	DataDir     string        // default "data"
-	LogOutput   io.Writer     // default os.Stderr
-	LogLevel    string        // default "notice"
-	JoinAddr    string        // default ""
-	Backend     Backend       // default LevelDB
-	NoSync      bool          // default false
-	OpenReads   bool          // default false
-	MaxPool     int           // default 8
-	TLSCertPath string        // default ""
-	TLSKeyPath  string        // default ""
-	Auth        string        // default ""
-	Advertise   string        // default ""
-	TryErrors   bool          // default false (return TRY instead of MOVED)
-	InitRunQuit bool          // default false
+	LocalTime     bool          // default false
+	TickDelay     time.Duration // default 200ms
+	BackupPath    string        // default ""
+	InitialData   any           // default nil
+	NodeID        string        // default "1"
+	Addr          string        // default ":11001"
+	DataDir       string        // default "data"
+	LogOutput     io.Writer     // default os.Stderr
+	LogLevel      string        // default "notice"
+	JoinAddr      string        // default ""
+	Backend       Backend       // default LevelDB
+	NoSync        bool          // default false
+	OpenReads     bool          // default false
+	MaxPool       int           // default 8
+	TLSCertPath   string        // default ""
+	TLSKeyPath    string        // default ""
+	Auth          string        // default ""
+	Advertise     string        // default ""
+	TryErrors     bool          // default false (return TRY instead of MOVED)
+	InitRunQuit   bool          // default false
+	MaxApplyBatch int           // default 256
+	Compressor    Compressor    // default Snappy
+	FlatDirAutoID bool          // default false (uses flat dir/id structure)
+}
+
+// Compressor is the raft stream byte compressor
+type Compressor string
+
+const (
+	Snappy    Compressor = "SNAP" // Snappy (Default)
+	Zstandard Compressor = "ZSTD" // Zstandard (Experimental)
+	Raw       Compressor = "RAW0" // No compression
+)
+
+func (compressor Compressor) String() string {
+	switch compressor {
+	case Zstandard:
+		return "Zstandard"
+	case Snappy:
+		return "Snappy"
+	case Raw:
+		return "Raw"
+	default:
+		return "Unknown"
+	}
+}
+
+func (compressor Compressor) known() bool {
+	switch compressor {
+	case Zstandard, Snappy, Raw:
+		return true
+	}
+	return false
 }
 
 // State captures the state of a Raft node: Follower, Candidate, Leader,
@@ -270,6 +338,10 @@ const (
 	// Bolt is an on-disk single-file b+tree database. This format has been a
 	// popular choice for Go-based Raft implementations for years.
 	Bolt
+	// Memory is an in-memory database. The data is never persisted.
+	Memory
+	// Wal (Experimental)
+	WAL
 )
 
 func (conf *Config) def() {
@@ -294,12 +366,47 @@ func (conf *Config) def() {
 	if conf.LogOutput == nil {
 		conf.LogOutput = os.Stderr
 	}
-	if conf.TickDelay == 0 {
+	if conf.TickDelay <= 0 {
 		conf.TickDelay = time.Millisecond * 200
 	}
-	if conf.MaxPool == 0 {
+	if conf.MaxPool <= 0 {
 		conf.MaxPool = 8
 	}
+	if conf.MaxApplyBatch <= 0 {
+		conf.MaxApplyBatch = 256
+	}
+	if !conf.Compressor.known() {
+		conf.Compressor = Snappy
+	}
+}
+
+func deleteUsageSecion(key string, s string) string {
+	bkey := "{{BEGIN_" + key + "}}\n"
+	ekey := "{{END_" + key + "}}\n"
+	i := strings.Index(s, bkey)
+	j := strings.Index(s, ekey)
+	if i == -1 || j < i {
+		return s
+	}
+	return s[:i] + s[j+len(ekey):]
+}
+
+func keepUsageSecion(key string, s string) string {
+	bkey := "{{BEGIN_" + key + "}}\n"
+	ekey := "{{END_" + key + "}}\n"
+	s = strings.ReplaceAll(s, bkey, "")
+	s = strings.ReplaceAll(s, ekey, "")
+	return s
+}
+
+func flagIsSet(name string) bool {
+	ok := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			ok = true
+		}
+	})
+	return ok
 }
 
 func confInit(conf *Config) {
@@ -316,69 +423,121 @@ func confInit(conf *Config) {
 			}
 		}
 		s := usage
-		s = strings.Replace(s, "{{VERSION}}", conf.Version, -1)
-		if conf.GitSHA == "" {
-			s = strings.Replace(s, " ({{GITSHA}})", "", -1)
-			s = strings.Replace(s, "{{GITSHA}}", "", -1)
+		if conf.FlatDirAutoID {
+			s = deleteUsageSecion("NODEID", s)
 		} else {
-			s = strings.Replace(s, "{{GITSHA}}", conf.GitSHA, -1)
+			s = keepUsageSecion("NODEID", s)
 		}
-		s = strings.Replace(s, "{{NAME}}", conf.Name, -1)
+
+		if conf.NoSync {
+			s = keepUsageSecion("SYNC", s)
+			s = deleteUsageSecion("NOSYNC", s)
+		} else {
+			s = deleteUsageSecion("SYNC", s)
+			s = keepUsageSecion("NOSYNC", s)
+		}
+		if conf.OpenReads {
+			s = keepUsageSecion("NOOPENREADS", s)
+			s = deleteUsageSecion("OPENREADS", s)
+		} else {
+			s = deleteUsageSecion("NOOPENREADS", s)
+			s = keepUsageSecion("OPENREADS", s)
+		}
+		s = strings.ReplaceAll(s, "{{VERSION}}", conf.Version)
+		if conf.GitSHA == "" {
+			s = strings.ReplaceAll(s, " ({{GITSHA}})", "")
+			s = strings.ReplaceAll(s, "{{GITSHA}}", "")
+		} else {
+			s = strings.ReplaceAll(s, "{{GITSHA}}", conf.GitSHA)
+		}
+		s = strings.ReplaceAll(s, "{{NAME}}", conf.Name)
 		if conf.Flag.Usage != nil {
 			s = conf.Flag.Usage(s)
 		}
-		s = strings.Replace(s, "{{USAGE}}", "", -1)
+		s = strings.ReplaceAll(s, "{{USAGE}}", "")
 		w.Write([]byte(s))
 		if w == os.Stdout {
 			os.Exit(0)
 		}
 	}
+
 	var backend string
-	var testNode string
-	// var vers bool
-	// flag.BoolVar(&vers, "v", false, "")
+	switch conf.Backend {
+	case WAL:
+		backend = "wal"
+	case LevelDB:
+		backend = "leveldb"
+	case Bolt:
+		backend = "bolt"
+	case Memory:
+		backend = "memory"
+	}
+
+	var vers bool
+	var sync bool
+	var noopenreads bool
+	flag.BoolVar(&vers, "v", false, "")
 	flag.StringVar(&conf.Addr, "a", conf.Addr, "")
-	flag.StringVar(&conf.NodeID, "n", conf.NodeID, "")
+	if !conf.FlatDirAutoID {
+		flag.StringVar(&conf.NodeID, "n", conf.NodeID, "")
+	}
 	flag.StringVar(&conf.DataDir, "d", conf.DataDir, "")
 	flag.StringVar(&conf.JoinAddr, "j", conf.JoinAddr, "")
+	flag.StringVar(&conf.JoinAddr, "join", conf.JoinAddr, "")
 	flag.StringVar(&conf.LogLevel, "l", conf.LogLevel, "")
-	flag.StringVar(&backend, "backend", "leveldb", "")
+	flag.StringVar(&backend, "backend", backend, "")
 	flag.StringVar(&conf.TLSCertPath, "tls-cert", conf.TLSCertPath, "")
 	flag.StringVar(&conf.TLSKeyPath, "tls-key", conf.TLSKeyPath, "")
 	flag.BoolVar(&conf.NoSync, "nosync", conf.NoSync, "")
+	flag.BoolVar(&sync, "sync", false, "")
 	flag.BoolVar(&conf.OpenReads, "openreads", conf.OpenReads, "")
+	flag.BoolVar(&conf.nonvoter, "nonvoter", false, "")
+	flag.BoolVar(&noopenreads, "noopenreads", false, "")
 	flag.StringVar(&conf.BackupPath, "restore", conf.BackupPath, "")
 	flag.BoolVar(&conf.LocalTime, "localtime", conf.LocalTime, "")
 	flag.StringVar(&conf.Auth, "auth", conf.Auth, "")
 	flag.StringVar(&conf.Advertise, "advertise", conf.Advertise, "")
-	flag.StringVar(&testNode, "t", "", "")
+	flag.StringVar(&conf.testnode, "t", "", "")
 	flag.BoolVar(&conf.TryErrors, "try-errors", conf.TryErrors, "")
 	flag.BoolVar(&conf.InitRunQuit, "init-run-quit", conf.InitRunQuit, "")
 	if conf.Flag.PreParse != nil {
 		conf.Flag.PreParse()
 	}
 	flag.Parse()
-	// if vers {
-	// 	fmt.Printf("%s\n", versline(*conf))
-	// 	os.Exit(0)
-	// }
+	if vers {
+		fmt.Printf("%s\n", versline(conf))
+		os.Exit(0)
+	}
+
+	if flagIsSet("sync") {
+		conf.NoSync = !sync
+	}
+
+	if flagIsSet("noopenreads") {
+		conf.OpenReads = !noopenreads
+	}
+
 	switch backend {
+	case "wal":
+		conf.Backend = WAL
 	case "leveldb":
 		conf.Backend = LevelDB
 	case "bolt":
 		conf.Backend = Bolt
+	case "memory":
+		conf.Backend = Memory
 	default:
 		fmt.Fprintf(os.Stderr, "invalid --backend: '%s'\n", backend)
 	}
-	switch testNode {
+	switch conf.testnode {
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
 		if conf.Addr == "" {
-			conf.Addr = ":1100" + testNode
+			conf.Addr = ":1100" + conf.testnode
 		} else {
-			conf.Addr = conf.Addr[:len(conf.Addr)-1] + testNode
+			conf.Addr = conf.Addr[:len(conf.Addr)-1] + conf.testnode
 		}
-		conf.NodeID = testNode
-		if testNode != "1" {
+		conf.NodeID = conf.testnode
+		if conf.testnode != "1" {
 			conf.JoinAddr = conf.Addr[:len(conf.Addr)-1] + "1"
 		}
 	case "":
@@ -430,14 +589,14 @@ func confInit(conf *Config) {
 }
 
 func (conf *Config) addCommand(kind byte, name string,
-	fn func(m Machine, args []string) (interface{}, error),
+	fn func(m Machine, args []string) (any, error),
 ) {
 	name = strings.ToLower(name)
 	if conf.cmds == nil {
 		conf.cmds = make(map[string]command)
 	}
 	conf.cmds[name] = command{kind, func(m Machine, ra *raftWrap,
-		args []string) (interface{}, error) {
+		args []string) (any, error) {
 		return fn(m, args)
 	}}
 }
@@ -446,10 +605,10 @@ func (conf *Config) addCommand(kind byte, name string,
 // input that was not previously defined with AddIntermediateCommand,
 // AddWriteCommand, or AddReadCommand.
 func (conf *Config) AddCatchallCommand(
-	fn func(m Machine, args []string) (interface{}, error),
+	fn func(m Machine, args []string) (any, error),
 ) {
-	conf.catchall = command{'s', func(m Machine, ra *raftWrap,
-		args []string) (interface{}, error) {
+	conf.catchall = command{'s', func(m Machine, ra *raftWrap, args []string,
+	) (any, error) {
 		return fn(m, args)
 	}}
 }
@@ -458,21 +617,21 @@ func (conf *Config) AddCatchallCommand(
 // specific operations. It *is not* intended for working with the machine data,
 // and doing so will risk data corruption.
 func (conf *Config) AddIntermediateCommand(name string,
-	fn func(m Machine, args []string) (interface{}, error),
+	fn func(m Machine, args []string) (any, error),
 ) {
 	conf.addCommand('s', name, fn)
 }
 
 // AddReadCommand adds a command for reading machine data.
 func (conf *Config) AddReadCommand(name string,
-	fn func(m Machine, args []string) (interface{}, error),
+	fn func(m Machine, args []string) (any, error),
 ) {
 	conf.addCommand('r', name, fn)
 }
 
 // AddWriteCommand adds a command for reading or altering machine data.
 func (conf *Config) AddWriteCommand(name string,
-	fn func(m Machine, args []string) (interface{}, error),
+	fn func(m Machine, args []string) (any, error),
 ) {
 	conf.addCommand('w', name, fn)
 }
@@ -494,7 +653,7 @@ func (s *jsonSnapshotType) Persist(wr io.Writer) error {
 	_, err := wr.Write(s.jsdata)
 	return err
 }
-func jsonSnapshot(data interface{}) (Snapshot, error) {
+func jsonSnapshot(data any) (Snapshot, error) {
 	if data == nil {
 		return &jsonSnapshotType{}, nil
 	}
@@ -505,7 +664,7 @@ func jsonSnapshot(data interface{}) (Snapshot, error) {
 	return &jsonSnapshotType{jsdata: jsdata}, nil
 }
 
-func jsonRestore(rd io.Reader, typ reflect.Type) (interface{}, error) {
+func jsonRestore(rd io.Reader, typ reflect.Type) (any, error) {
 	jsdata, err := io.ReadAll(rd)
 	if err != nil {
 		return nil, err
@@ -520,7 +679,7 @@ func jsonRestore(rd io.Reader, typ reflect.Type) (interface{}, error) {
 	return data, err
 }
 
-func versline(conf Config) string {
+func versline(conf *Config) string {
 	sha := ""
 	if conf.GitSHA != "" {
 		sha = " (" + conf.GitSHA + ")"
@@ -528,7 +687,7 @@ func versline(conf Config) string {
 	return fmt.Sprintf("%s version %s%s", conf.Name, conf.Version, sha)
 }
 
-func logInit(conf Config) (hclog.Logger, *redlog.Logger) {
+func logInit(conf *Config) (hclog.Logger, *redlog.Logger) {
 	var log *redlog.Logger
 	logLevel := conf.LogLevel
 	wr := conf.LogOutput
@@ -563,6 +722,27 @@ func logInit(conf Config) (hclog.Logger, *redlog.Logger) {
 		conf.LogReady(log)
 	}
 	log.Warningf("starting %s", versline(conf))
+
+	cfgmsg := ""
+	if conf.OpenReads {
+		cfgmsg += "openreads, "
+	} else {
+		cfgmsg += "noopenreads, "
+	}
+	if conf.NoSync {
+		cfgmsg += "nosync, "
+	} else {
+		cfgmsg += "sync, "
+	}
+	if conf.LocalTime {
+		cfgmsg += "localtime, "
+	} else {
+		cfgmsg += "remotetime, "
+	}
+	if cfgmsg != "" {
+		log.Printf("features: %s", cfgmsg[:len(cfgmsg)-2])
+	}
+
 	return hclog.New(&hclopts), log
 }
 
@@ -579,16 +759,67 @@ func stateChangeFilter(line string, log *redlog.Logger) string {
 	return line
 }
 
+func readConfig(dir string) ([]byte, error) {
+	json, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	json = bytes.TrimSpace(json)
+	if len(json) == 0 {
+		json = []byte("{}")
+	}
+	if !gjson.ValidBytes(json) {
+		return nil, errors.New("invalid json")
+	}
+	return json, nil
+}
+func writeConfig(dir string, json []byte) error {
+	json = pretty.Pretty(json)
+	return os.WriteFile(filepath.Join(dir, "config.json"), json, 0600)
+}
+
 type restoreData struct {
-	data  interface{}
+	data  any
 	ts    int64
 	seed  int64
 	start int64
 }
 
-func dataDirInit(conf Config, log *redlog.Logger) (string, *restoreData) {
+func dataDirInit(conf *Config, log *redlog.Logger) (string, *restoreData) {
 	var rdata *restoreData
-	dir := filepath.Join(conf.DataDir, conf.Name, conf.NodeID)
+	dir := conf.DataDir
+	if conf.FlatDirAutoID {
+		if conf.testnode != "" {
+			dir = filepath.Join(dir, conf.testnode)
+		}
+		if err := os.MkdirAll(dir, 0777); err != nil {
+			log.Fatal(err)
+		}
+		json, err := readConfig(dir)
+		if err != nil {
+			log.Fatal("config.json: ", err)
+		}
+		conf.NodeID = gjson.GetBytes(json, "node_id").String()
+		if conf.NodeID == "" {
+			conf.NodeID = genNodeID()
+			json, _ = sjson.SetBytes(json, "node_id", conf.NodeID)
+			err := writeConfig(dir, json)
+			if err != nil {
+				log.Fatal("config.json: ", err)
+			}
+		}
+		if !validNodeID(conf.NodeID) {
+			log.Fatal("config.json: invalid node id")
+		}
+
+	} else {
+		name := conf.DataDirAppName
+		if name == "" {
+			name = conf.Name
+		}
+		dir = filepath.Join(dir, name, conf.NodeID)
+	}
+
 	if conf.BackupPath != "" {
 		_, err := os.Stat(dir)
 		if err == nil {
@@ -613,10 +844,13 @@ func dataDirInit(conf Config, log *redlog.Logger) (string, *restoreData) {
 	if conf.DataDirReady != nil {
 		conf.DataDirReady(dir)
 	}
+
+	log.Printf("node: %s", conf.NodeID)
+
 	return dir, rdata
 }
 
-func dataDirRestoreBackup(conf Config, dir string, log *redlog.Logger,
+func dataDirRestoreBackup(conf *Config, dir string, log *redlog.Logger,
 ) (rdata *restoreData, err error) {
 	rdata = new(restoreData)
 	f, err := os.Open(conf.BackupPath)
@@ -638,7 +872,7 @@ func dataDirRestoreBackup(conf Config, dir string, log *redlog.Logger,
 			return nil, err
 		}
 	} else if conf.jsonSnaps {
-		rdata.data, err = func(rd io.Reader) (data interface{}, err error) {
+		rdata.data, err = func(rd io.Reader) (data any, err error) {
 			return jsonRestore(rd, conf.jsonType)
 		}(gr)
 		if err != nil {
@@ -650,33 +884,124 @@ func dataDirRestoreBackup(conf Config, dir string, log *redlog.Logger,
 	return rdata, nil
 }
 
-func storeInit(conf Config, dir string, log *redlog.Logger,
-) (raft.LogStore, raft.StableStore) {
-	switch conf.Backend {
-	case Bolt:
-		store, err := raftboltdb.NewBoltStore(filepath.Join(dir, "store"))
+func detectLogStore(path string, log *redlog.Logger) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "unknown"
+		}
+		log.Fatalf("detect log store: %s", err)
+	}
+	if !fi.IsDir() {
+		return "bolt"
+	}
+	data, err := os.ReadFile(filepath.Join(path, "LOGSTORE"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			data, err = os.ReadFile(filepath.Join(path, "CURRENT"))
+			if err == nil {
+				return "leveldb"
+			}
+			if os.IsNotExist(err) {
+				return "unknown"
+			}
+		}
+		log.Fatalf("detect log store: %s", err)
+	}
+	kind := strings.ToLower(strings.TrimSpace(string(data)))
+	switch kind {
+	case "memory", "wal", "leveldb", "bolt":
+		return kind
+	}
+	return "unknown"
+}
+
+func detectStableStore(path string, log *redlog.Logger) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "unknown"
+		}
+		log.Fatalf("detect stable store: %s", err)
+	}
+	if !fi.IsDir() {
+		return "bolt"
+	}
+	_, err = os.ReadFile(filepath.Join(path, "stable.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "unknown"
+		}
+		log.Fatalf("detect stable store: %s", err)
+	}
+	return "json"
+}
+
+func storeInit(conf *Config, dir string, log *redlog.Logger,
+) (lstore raft.LogStore, sstore raft.StableStore) {
+	var err error
+	dir = filepath.Join(dir, "store")
+
+	// detect existing the backend
+	existingLogStore := detectLogStore(dir, log)
+	existingStableStore := detectStableStore(dir, log)
+
+	log.Debugf("detected store: log=%s stable=%s", existingLogStore,
+		existingStableStore)
+
+	if existingLogStore == "bolt" ||
+		(existingLogStore == "unknown" && conf.Backend == Bolt) {
+		store, err := raftboltdb.NewBoltStore(dir)
 		if err != nil {
 			log.Fatalf("bolt store open: %s", err)
 		}
-		return store, store
-	case LevelDB:
+		sstore, lstore = store, store
+		log.Printf("using store: log=bolt stable=bolt")
+	} else if existingLogStore == "leveldb" ||
+		(existingLogStore == "unknown" && conf.Backend == LevelDB) {
 		dur := raftleveldb.High
 		if conf.NoSync {
 			dur = raftleveldb.Medium
 		}
-		store, err := raftleveldb.NewLevelDBStore(
-			filepath.Join(dir, "store"), dur)
+		store, err := raftleveldb.NewLevelDBStore(dir, dur)
 		if err != nil {
 			log.Fatalf("leveldb store open: %s", err)
 		}
-		return store, store
-	default:
-		log.Fatalf("invalid backend")
+		lstore = store
+		if existingLogStore == "leveldb" {
+			sstore = store
+			log.Printf("using store: log=leveldb stable=leveldb")
+		} else {
+			log.Printf("using store: log=leveldb stable=json")
+		}
+	} else if existingLogStore == "memory" ||
+		(existingLogStore == "unknown" && conf.Backend == Memory) {
+		lstore, err = newMemoryLogStore(dir)
+		if err != nil {
+			log.Fatalf("memory store open: %s", err)
+		}
+		log.Printf("using store: log=memory stable=json")
+	} else {
+		log.Printf("using store: log=wal stable=json")
 	}
-	return nil, nil
+	if lstore == nil {
+		lstore, err = newWALLogStore(dir, conf.NoSync)
+		if err != nil {
+			log.Fatalf("wal store open: %s", err)
+		}
+		log.Debugf("log store: WAL")
+	}
+	if sstore == nil {
+		sstore, err = newJSONStableStore(dir)
+		if err != nil {
+			log.Fatalf("json store open: %s", err)
+		}
+		log.Debugf("stable store: JSON")
+	}
+	return lstore, sstore
 }
 
-func snapshotInit(conf Config, dir string, m *machine, hclogger hclog.Logger,
+func snapshotInit(conf *Config, dir string, m *machine, hclogger hclog.Logger,
 	log *redlog.Logger,
 ) raft.SnapshotStore {
 	snaps, err := raft.NewFileSnapshotStoreWithLogger(dir, 3, hclogger)
@@ -687,7 +1012,7 @@ func snapshotInit(conf Config, dir string, m *machine, hclogger hclog.Logger,
 	return snaps
 }
 
-func machineInit(conf Config, dir string, rdata *restoreData,
+func machineInit(conf *Config, dir string, rdata *restoreData,
 	log *redlog.Logger,
 ) *machine {
 	m := new(machine)
@@ -757,9 +1082,13 @@ func (rt *remoteTime) Now() time.Time {
 	return ctime
 }
 
+func printExtraLogInfo(conf *Config, log *redlog.Logger) {
+	log.Debugf("using compressor: %s", conf.Compressor)
+}
+
 // remoteTimeInit initializes the remote time fetching services, and
 // continueously runs it in the background to keep synchronized.
-func remoteTimeInit(conf Config, log *redlog.Logger) *remoteTime {
+func remoteTimeInit(conf *Config, log *redlog.Logger) *remoteTime {
 	rt := new(remoteTime)
 	if conf.LocalTime {
 		log.Warning("using local time")
@@ -807,7 +1136,7 @@ func remoteTimeInit(conf Config, log *redlog.Logger) *remoteTime {
 	return rt
 }
 
-func raftInit(conf Config, hclogger hclog.Logger, fsm raft.FSM,
+func raftInit(conf *Config, hclogger hclog.Logger, fsm raft.FSM,
 	logStore raft.LogStore, stableStore raft.StableStore,
 	snaps raft.SnapshotStore, trans raft.Transport, log *redlog.Logger,
 ) *raftWrap {
@@ -852,7 +1181,7 @@ func raftInit(conf Config, hclogger hclog.Logger, fsm raft.FSM,
 // joinClusterIfNeeded attempts to make this server join a Raft cluster. If
 // the server already belongs to a cluster or if the server is bootstrapping
 // then this operation is ignored.
-func joinClusterIfNeeded(conf Config, ra *raftWrap, addr net.Addr,
+func joinClusterIfNeeded(conf *Config, ra *raftWrap, addr net.Addr,
 	tlscfg *tls.Config, log *redlog.Logger,
 ) {
 	// Get the current Raft cluster configuration for determining whether this
@@ -891,7 +1220,12 @@ func joinClusterIfNeeded(conf Config, ra *raftWrap, addr net.Addr,
 		} else {
 			// Joining an existing cluster
 			joinAddr := conf.JoinAddr
-			log.Noticef("joining existing cluster at %v", joinAddr)
+			sufferage := "voter"
+			if conf.nonvoter {
+				sufferage = "non-voter"
+			}
+			log.Noticef("joining existing cluster at %v as %s", joinAddr,
+				sufferage)
 			err := func() error {
 				for {
 					conn, err := RedisDial(joinAddr, conf.Auth, tlscfg)
@@ -900,7 +1234,7 @@ func joinClusterIfNeeded(conf Config, ra *raftWrap, addr net.Addr,
 					}
 					defer conn.Close()
 					res, err := redis.String(conn.Do("raft", "server", "add",
-						conf.NodeID, addrStr))
+						conf.NodeID, addrStr, sufferage))
 					if err != nil {
 						if strings.HasPrefix(err.Error(), "MOVED ") {
 							parts := strings.Split(err.Error(), " ")
@@ -981,7 +1315,7 @@ func RedisDial(addr, auth string, tlscfg *tls.Config) (redis.Conn, error) {
 	return conn, nil
 }
 
-func startUserServices(conf Config, svr *splitServer, m *machine, ra *raftWrap,
+func startUserServices(conf *Config, svr *splitServer, m *machine, ra *raftWrap,
 	log *redlog.Logger,
 ) {
 	// rearrange so that services with nil sniffers are last
@@ -1020,10 +1354,12 @@ type serverExtra struct {
 
 type raftWrap struct {
 	*raft.Raft
-	conf      Config
+	conf      *Config
 	advertise string
 	mu        sync.RWMutex
 	extra     map[string]serverExtra
+	sufmu     sync.Mutex
+	suf       raft.ServerSuffrage // do not access, call Voter() instead
 }
 
 func (ra *raftWrap) getExtraForAddr(addr string) (extra serverExtra, ok bool) {
@@ -1046,6 +1382,7 @@ type serverEntry struct {
 	address string
 	resolve string
 	leader  bool
+	voter   bool
 }
 
 func (e *serverEntry) clusterID() string {
@@ -1090,6 +1427,7 @@ func (ra *raftWrap) getServerList() ([]serverEntry, error) {
 			entry.resolve = entry.address
 		}
 		entry.leader = entry.resolve == leader || entry.address == leader
+		entry.voter = s.Suffrage == raft.Voter
 		servers = append(servers, entry)
 	}
 	return servers, nil
@@ -1183,11 +1521,39 @@ func appendUvarint(dst []byte, x uint64) []byte {
 	return append(dst, buf[:n]...)
 }
 
+func autoDecode(data []byte) ([]byte, error) {
+	if bytes.HasPrefix(data, []byte("ZSTD")) {
+		return zstd.DecodeTo(nil, data[4:])
+	} else if bytes.HasPrefix(data, []byte("RAW0")) {
+		return data[4:], nil
+	} else if bytes.HasPrefix(data, []byte("SNAP")) {
+		data = data[4:]
+	}
+	// fallback to snappy as this was the default prior to magic numbers
+	return snappy.Decode(nil, data)
+}
+
+func autoEncode(compressor Compressor, data []byte) []byte {
+	var out []byte
+	out = append(out, compressor...)
+	switch compressor {
+	case "ZSTD":
+		out = append(out, zstd.EncodeTo(nil, data)...)
+	case "RAW0":
+		out = append(out, data...)
+	case "SNAP":
+		out = append(out, snappy.Encode(nil, data)...)
+	default:
+		panic("invalid compressor '" + compressor + "'")
+	}
+	return out
+}
+
 // runWriteApplier is a background routine that handles all write requests.
 // It's job is to apply the request to the Raft log and returns the result to
 // writeRequest.
-func runWriteApplier(conf Config, m *machine, ra *raftWrap) {
-	var maxReqs = 256 // TODO: make configurable
+func runWriteApplier(conf *Config, m *machine, ra *raftWrap) {
+	var maxReqs = conf.MaxApplyBatch
 	for {
 		// Gather up as many requests (up to 256) into a single list.
 		var reqs []*writeRequestFuture
@@ -1220,7 +1586,8 @@ func runWriteApplier(conf Config, m *machine, ra *raftWrap) {
 				data = append(data, arg...)
 			}
 		}
-		data = snappy.Encode(nil, data)
+
+		data = autoEncode(conf.Compressor, data)
 
 		// Apply the data and read back the messages
 		resps, err := func() ([]applyResp, error) {
@@ -1280,7 +1647,7 @@ func getClusterLastIndex(ra *raftWrap, tlscfg *tls.Config, auth string,
 
 // runLogLoadedPoller is a background routine that reports on raft log progress
 // and also maintains the m.logLoaded atomic boolean for open read systems.
-func runLogLoadedPoller(conf Config, m *machine, ra *raftWrap,
+func runLogLoadedPoller(conf *Config, m *machine, ra *raftWrap,
 	tlscfg *tls.Config, log *redlog.Logger,
 ) {
 	var loaded bool
@@ -1342,7 +1709,7 @@ func runLogLoadedPoller(conf Config, m *machine, ra *raftWrap,
 
 // runTicker is a background routine that keeps the raft machine time and
 // random seed updated.
-func runTicker(conf Config, rt *remoteTime, m *machine, ra *raftWrap,
+func runTicker(conf *Config, rt *remoteTime, m *machine, ra *raftWrap,
 	log *redlog.Logger,
 ) {
 	rbuf := make([]byte, 4096)
@@ -1426,7 +1793,7 @@ func (s *transportStream) Dial(addr raft.ServerAddress, timeout time.Duration,
 	return conn, nil
 }
 
-func transportInit(conf Config, tlscfg *tls.Config, svr *splitServer,
+func transportInit(conf *Config, tlscfg *tls.Config, svr *splitServer,
 	hclogger hclog.Logger, log *redlog.Logger,
 ) raft.Transport {
 	ln := svr.split(func(r io.Reader) (n int, ok bool) {
@@ -1452,7 +1819,7 @@ func transportInit(conf Config, tlscfg *tls.Config, svr *splitServer,
 	return raft.NewNetworkTransport(stream, conf.MaxPool, 0, log)
 }
 
-func serverInit(conf Config, tlscfg *tls.Config, log *redlog.Logger,
+func serverInit(conf *Config, tlscfg *tls.Config, log *redlog.Logger,
 ) (*splitServer, net.Addr) {
 	var ln net.Listener
 	var err error
@@ -1495,7 +1862,7 @@ func parseTLSConfig(certFile, keyFile string) (*tls.Config, error) {
 	return tlscfg, nil
 }
 
-func tlsInit(conf Config, log *redlog.Logger) *tls.Config {
+func tlsInit(conf *Config, log *redlog.Logger) *tls.Config {
 	if conf.TLSCertPath == "" || conf.TLSKeyPath == "" {
 		return nil
 	}
@@ -1669,7 +2036,7 @@ func (m *machine) Restore(rc io.ReadCloser) error {
 	restore := m.restore
 	if restore == nil {
 		if m.jsonSnaps {
-			restore = func(rd io.Reader) (data interface{}, err error) {
+			restore = func(rd io.Reader) (data any, err error) {
 				return jsonRestore(rd, m.jsonType)
 			}
 		} else {
@@ -1691,7 +2058,7 @@ func (m *machine) Restore(rc io.ReadCloser) error {
 	return err
 }
 
-func (m *machine) Context() interface{} {
+func (m *machine) Context() any {
 	return nil
 }
 
@@ -1770,7 +2137,7 @@ var ErrNotLeader = raft.ErrNotLeader
 
 type command struct {
 	kind byte // 's' system, 'r' read, 'w' write
-	fn   func(m Machine, ra *raftWrap, args []string) (interface{}, error)
+	fn   func(m Machine, ra *raftWrap, args []string) (any, error)
 }
 
 // The Machine interface is passed to every command. It includes the user data
@@ -1794,7 +2161,7 @@ type Machine interface {
 	// Read commands.
 	// For Intermediate commands, it's not safe to read or write data from
 	// this interface and you should use at your own risk.
-	Data() interface{}
+	Data() any
 	// Now generates a stable timestamp that is synced with internet time
 	// and for Write commands is always monotonical increasing. It's made to
 	// be a trusted source of time for performing operations on the user data.
@@ -1815,14 +2182,14 @@ type Machine interface {
 	// Config.ConnOpened callback.
 	// Only available for Intermediate and Read commands.
 	// Returns nil for Write Commands.
-	Context() interface{}
+	Context() any
 }
 
 type machine struct {
-	snapshot   func(data interface{}) (Snapshot, error)
-	restore    func(rd io.Reader) (data interface{}, err error)
-	connOpened func(addr string) (context interface{}, accept bool)
-	connClosed func(context interface{}, addr string)
+	snapshot   func(data any) (Snapshot, error)
+	restore    func(rd io.Reader) (data any, err error)
+	connOpened func(addr string) (context any, accept bool)
+	connClosed func(context any, addr string)
 	jsonSnaps  bool               //
 	jsonType   reflect.Type       //
 	snaps      raft.SnapshotStore //
@@ -1850,7 +2217,7 @@ type machine struct {
 	start        int64        // !! PERSISTED !! first non-zero timestamp
 	ts           int64        // !! PERSISTED !! current timestamp
 	seed         int64        // !! PERSISTED !! current seed
-	data         interface{}  // !! PERSISTED !! user data
+	data         any          // !! PERSISTED !! user data
 
 	wrC chan *writeRequestFuture
 }
@@ -1858,13 +2225,13 @@ type machine struct {
 var _ Machine = &machine{}
 
 type applyResp struct {
-	resp interface{}
+	resp any
 	elap time.Duration
 	err  error
 }
 
-func (m *machine) Apply(l *raft.Log) interface{} {
-	packet, err := snappy.Decode(nil, l.Data)
+func (m *machine) Apply(l *raft.Log) any {
+	packet, err := autoDecode(l.Data)
 	if err != nil {
 		m.log.Panic(err)
 	}
@@ -1927,7 +2294,7 @@ func (m *machine) Apply(l *raft.Log) interface{} {
 	return resps
 }
 
-func (m *machine) Data() interface{} {
+func (m *machine) Data() any {
 	return m.data
 }
 
@@ -1966,6 +2333,34 @@ func (m *machine) UUID() string {
 	buf[18] = '-'
 	buf[23] = '-'
 	return string(buf[:])
+}
+
+func genNodeID() string {
+	var buf [9]byte
+	rand.Read(buf[:4])
+	binary.BigEndian.PutUint32(buf[5:], uint32(time.Now().Unix()))
+	for i := range len(buf) {
+		buf[i] = hexchars[buf[i]&15]
+	}
+	buf[4] = '-'
+	return string(buf[:])
+}
+
+func validNodeIDChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' || c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+func validNodeID(id string) bool {
+	if len(id) == 0 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if !validNodeIDChar(id[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *machine) Int() int {
@@ -2033,7 +2428,7 @@ func (m *machine) Now() time.Time {
 // contextMachine wraps the machine in a connection context.
 type contextMachine struct {
 	reader  bool
-	context interface{}
+	context any
 	m       *machine
 }
 
@@ -2051,9 +2446,9 @@ func (m contextMachine) Rand() Rand {
 	}
 	return nil
 }
-func (m contextMachine) Context() interface{} { return m.context }
-func (m contextMachine) Log() Logger          { return m.m.Log() }
-func (m contextMachine) Data() interface{}    { return m.m.Data() }
+func (m contextMachine) Context() any { return m.context }
+func (m contextMachine) Log() Logger  { return m.m.Log() }
+func (m contextMachine) Data() any    { return m.m.Data() }
 
 func getBaseMachine(m Machine) *machine {
 	switch m := m.(type) {
@@ -2094,7 +2489,7 @@ func WriteRawMachineInfo(m Machine, info *RawMachineInfo) {
 // help: barrier is a noop that saves to the raft log. It can be used to
 // ensure that the current server is the leader and that the cluster
 // is working.
-func cmdBARRIER(um Machine, ra *raftWrap, args []string) (interface{}, error) {
+func cmdBARRIER(um Machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 1 {
 		return nil, ErrWrongNumArgs
 	}
@@ -2105,7 +2500,7 @@ func cmdBARRIER(um Machine, ra *raftWrap, args []string) (interface{}, error) {
 // help: updates the machine timestamp and random seed. It's not possible to
 // directly call this from a client service. It can only be called by
 // its own internal server instance.
-func cmdTICK(um Machine, ra *raftWrap, args []string) (interface{}, error) {
+func cmdTICK(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
@@ -2143,7 +2538,7 @@ func cmdTICK(um Machine, ra *raftWrap, args []string) (interface{}, error) {
 
 // CLUSTER subcommand args...
 // help: calls a system-level cluster operation.
-func cmdCLUSTER(um Machine, ra *raftWrap, args []string) (interface{}, error) {
+func cmdCLUSTER(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
@@ -2161,7 +2556,7 @@ func cmdCLUSTER(um Machine, ra *raftWrap, args []string) (interface{}, error) {
 
 // RAFT subcommand args...
 // help: calls a system-level raft operation.
-func cmdRAFT(um Machine, ra *raftWrap, args []string) (interface{}, error) {
+func cmdRAFT(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
@@ -2179,8 +2574,7 @@ func cmdRAFT(um Machine, ra *raftWrap, args []string) (interface{}, error) {
 
 // RAFT LEADER
 // help: returns the current leader; string
-func cmdRAFTLEADER(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTLEADER(um Machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 2 {
 		return nil, errWrongNumArgsRaft
 	}
@@ -2188,8 +2582,7 @@ func cmdRAFTLEADER(um Machine, ra *raftWrap, args []string,
 }
 
 // RAFT SERVER subcommand args...
-func cmdRAFTSERVER(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSERVER(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
@@ -2202,8 +2595,8 @@ func cmdRAFTSERVER(um Machine, ra *raftWrap, args []string,
 		return cmdRAFTSERVERLIST(m, ra, args)
 	case "add":
 		return cmdRAFTSERVERADD(m, ra, args)
-	case "remove":
-		return cmdRAFTSERVERREMOVE(m, ra, args)
+	case "remove", "promote", "demote":
+		return cmdRAFTSERVERACTION(m, ra, args)
 	default:
 		return nil, fmt.Errorf("unknown raft command '%s', try RAFT HELP",
 			args[1])
@@ -2212,8 +2605,7 @@ func cmdRAFTSERVER(um Machine, ra *raftWrap, args []string,
 
 // RAFT SERVER LIST
 // help: returns a list of the servers in the cluster
-func cmdRAFTSERVERLIST(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSERVERLIST(m *machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 3 {
 		return nil, errWrongNumArgsRaft
 	}
@@ -2227,19 +2619,44 @@ func cmdRAFTSERVERLIST(m *machine, ra *raftWrap, args []string,
 			"id", s.id,
 			"address", s.address,
 			"leader", fmt.Sprint(s.leader),
+			"voter", fmt.Sprint(s.voter),
 		})
 	}
 	return res, nil
 }
 
-// RAFT SERVER REMOVE id
+// RAFT SERVER (REMOVE|PROMOTE|DEMOTE) id
 // help: removes a server from the cluster; bool
-func cmdRAFTSERVERREMOVE(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSERVERACTION(m *machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 4 {
 		return nil, errWrongNumArgsRaft
 	}
-	f := ra.RemoveServer(raft.ServerID(string(args[3])), 0, 0)
+	id := raft.ServerID(string(args[3]))
+	var f raft.IndexFuture
+	switch strings.ToLower(string(args[2])) {
+	case "remove":
+		f = ra.RemoveServer(id, 0, 0)
+	case "demote":
+		f = ra.DemoteVoter(id, 0, 0)
+	case "promote":
+		cf := ra.GetConfiguration()
+		if err := cf.Error(); err != nil {
+			return nil, fmt.Errorf("could not get configuration: %s", err)
+		}
+		var addr raft.ServerAddress
+		for _, server := range cf.Configuration().Servers {
+			if server.ID == id {
+				addr = server.Address
+				break
+			}
+		}
+		if addr == "" {
+			return nil, fmt.Errorf("server not found")
+		}
+		f = ra.AddVoter(id, addr, 0, 0)
+	default:
+		return nil, ErrSyntax
+	}
 	err := f.Error()
 	if err != nil {
 		return nil, errRaftConvert(ra, err)
@@ -2247,43 +2664,59 @@ func cmdRAFTSERVERREMOVE(m *machine, ra *raftWrap, args []string,
 	return true, nil
 }
 
-// RAFT SERVER ADD id address
+// RAFT SERVER ADD id address [NONVOTER]
 // help: Returns true if server added, or error; bool
-func cmdRAFTSERVERADD(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
-	if len(args) != 5 {
+func cmdRAFTSERVERADD(m *machine, ra *raftWrap, args []string) (any, error) {
+	if len(args) < 5 {
 		return nil, errWrongNumArgsRaft
 	}
-	err := ra.AddVoter(raft.ServerID(args[3]), raft.ServerAddress(args[4]),
-		0, 0).Error()
-	if err != nil {
+	voter := true
+	for i := 5; i < len(args); i++ {
+		switch strings.ToLower(args[i]) {
+		case "nonvoter", "non-voter":
+			voter = false
+		case "voter":
+			voter = true
+		default:
+			return nil, ErrSyntax
+		}
+	}
+	id := raft.ServerID(args[3])
+	addr := raft.ServerAddress(args[4])
+	var fut raft.IndexFuture
+	if voter {
+		fut = ra.AddVoter(id, addr, 0, 0)
+	} else {
+		fut = ra.AddNonvoter(id, addr, 0, 0)
+	}
+	if err := fut.Error(); err != nil {
 		return nil, errRaftConvert(ra, err)
 	}
 	return true, nil
 }
 
-// RAFT INFO [pattern]
+// RAFT INFO [pattern ...]
 // help: returns various raft related info; map[string]string
-func cmdRAFTINFO(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTINFO(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
 	}
-	pattern := "*"
-	switch len(args) {
-	case 2:
-	case 3:
-		pattern = args[2]
-	default:
-		return nil, errWrongNumArgsRaft
+	var patterns []string
+	if len(args) > 2 {
+		patterns = args[2:]
 	}
-	if pattern == "state" {
-		// Fast path to avoid locks. Under the hood there's only a single
-		// atomic load
-		return []string{"state", ra.State().String()}, nil
+	if len(patterns) == 1 {
+		// Fast path to avoid locks.
+		switch patterns[0] {
+		case "voter":
+			return []string{"voter", fmt.Sprint(ra.Voter())}, nil
+		case "state":
+			return []string{"state", ra.State().String()}, nil
+		case "id":
+			return []string{"id", ra.conf.NodeID}, nil
+		}
 	}
-
 	stats := ra.Stats()
 	m.mu.RLock()
 	behind := m.logRemain
@@ -2291,18 +2724,25 @@ func cmdRAFTINFO(um Machine, ra *raftWrap, args []string,
 	m.mu.RUnlock()
 	stats["logs_behind"] = fmt.Sprint(behind)
 	stats["logs_loaded_percent"] = fmt.Sprintf("%0.1f", percent*100)
+	stats["voter"] = fmt.Sprint(ra.Voter())
+	stats["id"] = ra.conf.NodeID
+	if len(patterns) == 0 {
+		return stats, nil
+	}
 	final := make(map[string]string)
 	for key, value := range stats {
-		if match.Match(key, pattern) {
-			final[key] = value
+		for i := 0; i < len(patterns); i++ {
+			if match.Match(key, patterns[i]) {
+				final[key] = value
+				break
+			}
 		}
 	}
 	return final, nil
 }
 
 // RAFT SNAPSHOT subcommand args...
-func cmdRAFTSNAPSHOT(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSNAPSHOT(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
@@ -2328,8 +2768,7 @@ func cmdRAFTSNAPSHOT(um Machine, ra *raftWrap, args []string,
 // RAFT SNAPSHOT NOW
 // help: takes a snapshot of the data and returns information relating to the
 // resulting snapshot; map[string]string
-func cmdRAFTSNAPSHOTNOW(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSNAPSHOTNOW(m *machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 3 {
 		return nil, errWrongNumArgsRaft
 	}
@@ -2367,8 +2806,7 @@ func cmdRAFTSNAPSHOTNOW(m *machine, ra *raftWrap, args []string,
 
 // RAFT SNAPSHOT LIST
 // help: returns a list of the current snapshots on disk. []map[string]string
-func cmdRAFTSNAPSHOTLIST(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSNAPSHOTLIST(m *machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 3 {
 		return nil, errWrongNumArgsRaft
 	}
@@ -2390,8 +2828,7 @@ func cmdRAFTSNAPSHOTLIST(m *machine, ra *raftWrap, args []string,
 
 // RAFT SNAPSHOT FILE id
 // help: returns the path to the snapshot file; string
-func cmdRAFTSNAPSHOTFILE(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSNAPSHOTFILE(m *machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 4 {
 		return nil, errWrongNumArgsRaft
 	}
@@ -2405,8 +2842,7 @@ func cmdRAFTSNAPSHOTFILE(m *machine, ra *raftWrap, args []string,
 
 // RAFT SNAPSHOT READ id [RANGE offset limit]
 // help: reads the contents of a snapshot file; []byte
-func cmdRAFTSNAPSHOTREAD(m *machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTSNAPSHOTREAD(m *machine, ra *raftWrap, args []string) (any, error) {
 	var id string
 	var offset, limit int64
 	var allBytes bool
@@ -2501,8 +2937,7 @@ var clusterCommands = map[string]command{
 
 // CLUSTER HELP
 // help: returns the valid RAFT related commands; []string
-func cmdCLUSTERHELP(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdCLUSTERHELP(um Machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 2 {
 		return nil, errWrongNumArgsRaft
 	}
@@ -2516,8 +2951,7 @@ func cmdCLUSTERHELP(um Machine, ra *raftWrap, args []string,
 
 // CLUSTER INFO
 // help: returns various redis cluster info; string
-func cmdCLUSTERINFO(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdCLUSTERINFO(um Machine, ra *raftWrap, args []string) (any, error) {
 	slist, err := ra.getServerList()
 	if err != nil {
 		return nil, errRaftConvert(ra, err)
@@ -2543,8 +2977,7 @@ func cmdCLUSTERINFO(um Machine, ra *raftWrap, args []string,
 // CLUSTER SLOTS
 // help: returns the cluster slots, which is always all slots being assigned
 // to the leader.
-func cmdCLUSTERSLOTS(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdCLUSTERSLOTS(um Machine, ra *raftWrap, args []string) (any, error) {
 	slist, err := ra.getServerList()
 	if err != nil {
 		return nil, errRaftConvert(ra, err)
@@ -2559,11 +2992,11 @@ func cmdCLUSTERSLOTS(um Machine, ra *raftWrap, args []string,
 	if !leader.leader {
 		return nil, errors.New("CLUSTERDOWN The cluster is down")
 	}
-	return []interface{}{
-		[]interface{}{
+	return []any{
+		[]any{
 			redcon.SimpleInt(0),
 			redcon.SimpleInt(16383),
-			[]interface{}{
+			[]any{
 				leader.host(),
 				redcon.SimpleInt(leader.port()),
 				leader.clusterID(),
@@ -2574,8 +3007,7 @@ func cmdCLUSTERSLOTS(um Machine, ra *raftWrap, args []string,
 
 // CLUSTER NODES
 // help: returns the cluster nodes
-func cmdCLUSTERNODES(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdCLUSTERNODES(um Machine, ra *raftWrap, args []string) (any, error) {
 	slist, err := ra.getServerList()
 	if err != nil {
 		return nil, errRaftConvert(ra, err)
@@ -2618,18 +3050,19 @@ var raftCommands = map[string]command{
 
 // RAFT HELP
 // help: returns the valid RAFT related commands; []string
-func cmdRAFTHELP(um Machine, ra *raftWrap, args []string,
-) (interface{}, error) {
+func cmdRAFTHELP(um Machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 2 {
 		return nil, errWrongNumArgsRaft
 	}
 	lines := []redcon.SimpleString{
 		"RAFT LEADER",
-		"RAFT INFO [pattern]",
+		"RAFT INFO [pattern ...]",
 
 		"RAFT SERVER LIST",
-		"RAFT SERVER ADD id address",
+		"RAFT SERVER ADD id address [NONVOTER]",
 		"RAFT SERVER REMOVE id",
+		"RAFT SERVER PROMOTE id",
+		"RAFT SERVER DEMOTE id",
 
 		"RAFT SNAPSHOT NOW",
 		"RAFT SNAPSHOT LIST",
@@ -2640,7 +3073,7 @@ func cmdRAFTHELP(um Machine, ra *raftWrap, args []string,
 }
 
 // VERSION
-func cmdVERSION(um Machine, ra *raftWrap, args []string) (interface{}, error) {
+func cmdVERSION(um Machine, ra *raftWrap, args []string) (any, error) {
 	if len(args) != 1 {
 		return nil, ErrWrongNumArgs
 	}
@@ -2648,7 +3081,7 @@ func cmdVERSION(um Machine, ra *raftWrap, args []string) (interface{}, error) {
 }
 
 // MACHINE [HUMAN]
-func cmdMACHINE(um Machine, ra *raftWrap, args []string) (interface{}, error) {
+func cmdMACHINE(um Machine, ra *raftWrap, args []string) (any, error) {
 	m := getBaseMachine(um)
 	if m == nil {
 		return nil, ErrInvalid
@@ -2685,30 +3118,30 @@ func cmdMACHINE(um Machine, ra *raftWrap, args []string) (interface{}, error) {
 
 // Logger is the logger used by Uhaha for printing all console messages.
 type Logger interface {
-	Debugf(format string, args ...interface{})
-	Debug(args ...interface{})
-	Debugln(args ...interface{})
-	Verbf(format string, args ...interface{})
-	Verb(args ...interface{})
-	Verbln(args ...interface{})
-	Noticef(format string, args ...interface{})
-	Notice(args ...interface{})
-	Noticeln(args ...interface{})
-	Printf(format string, args ...interface{})
-	Print(args ...interface{})
-	Println(args ...interface{})
-	Warningf(format string, args ...interface{})
-	Warning(args ...interface{})
-	Warningln(args ...interface{})
-	Fatalf(format string, args ...interface{})
-	Fatal(args ...interface{})
-	Fatalln(args ...interface{})
-	Panicf(format string, args ...interface{})
-	Panic(args ...interface{})
-	Panicln(args ...interface{})
-	Errorf(format string, args ...interface{})
-	Error(args ...interface{})
-	Errorln(args ...interface{})
+	Debugf(format string, args ...any)
+	Debug(args ...any)
+	Debugln(args ...any)
+	Verbf(format string, args ...any)
+	Verb(args ...any)
+	Verbln(args ...any)
+	Noticef(format string, args ...any)
+	Notice(args ...any)
+	Noticeln(args ...any)
+	Printf(format string, args ...any)
+	Print(args ...any)
+	Println(args ...any)
+	Warningf(format string, args ...any)
+	Warning(args ...any)
+	Warningln(args ...any)
+	Fatalf(format string, args ...any)
+	Fatal(args ...any)
+	Fatalln(args ...any)
+	Panicf(format string, args ...any)
+	Panic(args ...any)
+	Panicln(args ...any)
+	Errorf(format string, args ...any)
+	Error(args ...any)
+	Errorln(args ...any)
 }
 
 // ErrWrongNumArgs is returned when the arg count is wrong
@@ -2729,13 +3162,13 @@ var ErrCorrupt = errors.New("corrupt")
 // Receiver ...
 type Receiver interface {
 	Args() []string
-	Recv() (interface{}, time.Duration, error)
+	Recv() (any, time.Duration, error)
 }
 
 // SendOptions ...
 type SendOptions struct {
-	Context        interface{}
-	From           interface{}
+	Context        any
+	From           any
 	AllowOpenReads bool
 	DenyOpenReads  bool
 }
@@ -2773,7 +3206,7 @@ type Message struct {
 	// Args are the original command arguments.
 	Args []string
 	// Resp is the command reponse, if not an error.
-	Resp interface{}
+	Resp any
 	// Err is the command error, if not successful.
 	Err error
 	// Elapsed is the amount of time that the command took to process.
@@ -2833,9 +3266,9 @@ func (m *monitor) NewObserver() Observer {
 }
 
 type ResponseFilter func(
-	serviceName string, context interface{},
-	args []string, v interface{},
-) interface{}
+	serviceName string, context any,
+	args []string, v any,
+) any
 
 // Service is a client facing service.
 type Service interface {
@@ -2850,9 +3283,9 @@ type Service interface {
 	// Monitor returns a service monitor for observing client commands.
 	Monitor() Monitor
 	// Opened
-	Opened(addr string) (context interface{}, accept bool)
+	Opened(addr string) (context any, accept bool)
 	// Closed
-	Closed(context interface{}, addr string)
+	Closed(context any, addr string)
 	// ResponseFilter
 	ResponseFilter() ResponseFilter
 }
@@ -2872,7 +3305,7 @@ type service struct {
 	rfilt ResponseFilter
 
 	writeMu sync.Mutex
-	write   map[interface{}]*writeRequestFuture
+	write   map[any]*writeRequestFuture
 }
 
 var _ Service = &service{}
@@ -2881,7 +3314,7 @@ func newService(m *machine, ra *raftWrap, auth, name string,
 	rfilt ResponseFilter,
 ) *service {
 	s := &service{m: m, ra: ra, auth: auth, name: name, rfilt: rfilt}
-	s.write = make(map[interface{}]*writeRequestFuture)
+	s.write = make(map[any]*writeRequestFuture)
 	s.mon = newMonitor(s)
 	return s
 }
@@ -2979,21 +3412,21 @@ func (s *service) Send(args []string, opts *SendOptions) Receiver {
 	}
 }
 
-func (s *service) Opened(addr string) (context interface{}, accept bool) {
+func (s *service) Opened(addr string) (context any, accept bool) {
 	if s.m.connOpened != nil {
 		return s.m.connOpened(addr)
 	}
 	return nil, true
 }
 
-func (s *service) Closed(context interface{}, addr string) {
+func (s *service) Closed(context any, addr string) {
 	if s.m.connClosed != nil {
 		s.m.connClosed(context, addr)
 	}
 }
 
 func (s *service) execRead(cmd command, args []string, opts *SendOptions,
-) (interface{}, error) {
+) (any, error) {
 	openReads := s.m.openReads
 	if opts.AllowOpenReads {
 		if opts.DenyOpenReads {
@@ -3003,7 +3436,7 @@ func (s *service) execRead(cmd command, args []string, opts *SendOptions,
 	} else if opts.DenyOpenReads {
 		openReads = false
 	}
-	var resp interface{}
+	var resp any
 	var err error
 	if openReads {
 		resp, err = s.execOpenRead(cmd, args, opts)
@@ -3014,7 +3447,7 @@ func (s *service) execRead(cmd command, args []string, opts *SendOptions,
 }
 
 func (s *service) execOpenRead(cmd command, args []string, opts *SendOptions,
-) (interface{}, error) {
+) (any, error) {
 	// open reads can be performed on the leaders and followers that have a log
 	// which is reasonably loaded.
 	if atomic.LoadInt32(&s.m.logLoaded) == 0 {
@@ -3033,7 +3466,7 @@ func (s *service) execOpenRead(cmd command, args []string, opts *SendOptions,
 }
 
 func (s *service) execNonOpenRead(cmd command, args []string, opts *SendOptions,
-) (interface{}, error) {
+) (any, error) {
 	// Non-open reads can only be performed on a leader that has received
 	// a tick response. In this case a tick acts as a write barrier ensuring
 	// that any read command will always follow the tick.
@@ -3052,13 +3485,13 @@ func (s *service) execNonOpenRead(cmd command, args []string, opts *SendOptions,
 	return cmd.fn(m, s.ra, args)
 }
 
-func (s *service) addWrite(from interface{}, r *writeRequestFuture) {
+func (s *service) addWrite(from any, r *writeRequestFuture) {
 	s.writeMu.Lock()
 	s.write[from] = r
 	s.writeMu.Unlock()
 }
 
-func (s *service) waitWrite(from interface{}) {
+func (s *service) waitWrite(from any) {
 	s.writeMu.Lock()
 	r := s.write[from]
 	s.writeMu.Unlock()
@@ -3069,12 +3502,12 @@ func (s *service) waitWrite(from interface{}) {
 
 type simpleResponse struct {
 	args []string
-	v    interface{}
+	v    any
 	elap time.Duration
 	err  error
 }
 
-func (r *simpleResponse) Recv() (interface{}, time.Duration, error) {
+func (r *simpleResponse) Recv() (any, time.Duration, error) {
 	return r.v, r.elap, r.err
 }
 
@@ -3083,8 +3516,7 @@ func (r *simpleResponse) Args() []string {
 }
 
 // Response ...
-func Response(args []string, v interface{}, elapsed time.Duration, err error,
-) Receiver {
+func Response(args []string, v any, elapsed time.Duration, err error) Receiver {
 	return &simpleResponse{args, v, elapsed, err}
 }
 
@@ -3095,12 +3527,12 @@ func Response(args []string, v interface{}, elapsed time.Duration, err error,
 // `wg.Done` is called.
 type writeRequestFuture struct {
 	args []string
-	resp interface{}
+	resp any
 	err  error
 	elap time.Duration
 	wg   sync.WaitGroup
 	s    *service
-	from interface{}
+	from any
 }
 
 func (r *writeRequestFuture) Args() []string {
@@ -3109,7 +3541,7 @@ func (r *writeRequestFuture) Args() []string {
 
 // Recv received the response and time elapsed to process the write. Or, it
 // returns an error.
-func (r *writeRequestFuture) Recv() (interface{}, time.Duration, error) {
+func (r *writeRequestFuture) Recv() (any, time.Duration, error) {
 	r.wg.Wait()
 	r.s.writeMu.Lock()
 	if r.s.write[r.from] == r {
@@ -3250,7 +3682,7 @@ func redisConnWriteAny(
 	conn redcon.Conn,
 	client *redisClient,
 	args []string,
-	v interface{},
+	v any,
 ) {
 	if rfilt != nil {
 		v = rfilt(sname, client.opts.Context, args, v)
@@ -3325,7 +3757,7 @@ type HijackedConn interface {
 	ReadCommand() (args []string, err error)
 	// WriteAny writes any type to the write buffer using the format rules that
 	// are defined by the original Service.
-	WriteAny(v interface{})
+	WriteAny(v any)
 	// WriteRaw writes raw data to the write buffer.
 	WriteRaw(data []byte)
 	// Flush the write write buffer and send data to the connection.
@@ -3337,7 +3769,7 @@ type HijackedConn interface {
 type redisHijackConn struct {
 	dconn redcon.DetachedConn
 	cmds  []redcon.Command
-	// anyWrap func(v interface{}) []byte
+	// anyWrap func(v any) []byte
 }
 
 func newRedisHijackedConn(dconn redcon.DetachedConn) *redisHijackConn {
@@ -3365,7 +3797,7 @@ func (conn *redisHijackConn) ReadCommands(iter func(args []string) bool) error {
 	return nil
 }
 
-func (conn *redisHijackConn) WriteAny(v interface{}) {
+func (conn *redisHijackConn) WriteAny(v any) {
 	conn.dconn.WriteAny(v)
 }
 
@@ -3424,6 +3856,8 @@ type localRedisConn struct {
 	rc *localRedconConn
 }
 
+// WriteBulkFrom write bulk from io.Reader, size n
+
 func (conn *localRedisConn) Close() {
 	conn.lc.closed(conn.rc, nil)
 }
@@ -3447,14 +3881,14 @@ func (conn *localRedisConn) Do(args ...string) redcon.RESP {
 }
 
 type localRedconConn struct {
-	ctx  interface{}
+	ctx  any
 	out  []byte
 	conn *localRedisConn
 }
 
 func (c *localRedconConn) Close() error                   { return nil }
-func (c *localRedconConn) Context() interface{}           { return c.ctx }
-func (c *localRedconConn) SetContext(v interface{})       { c.ctx = v }
+func (c *localRedconConn) Context() any                   { return c.ctx }
+func (c *localRedconConn) SetContext(v any)               { c.ctx = v }
 func (c *localRedconConn) SetReadBuffer(n int)            {}
 func (c *localRedconConn) RemoteAddr() string             { return "" }
 func (c *localRedconConn) ReadPipeline() []redcon.Command { return nil }
@@ -3492,6 +3926,295 @@ func (c *localRedconConn) WriteNull() {
 func (c *localRedconConn) WriteRaw(data []byte) {
 	c.out = append(c.out, data...)
 }
-func (c *localRedconConn) WriteAny(v interface{}) {
+func (c *localRedconConn) WriteAny(v any) {
 	c.out = redcon.AppendAny(c.out, v)
+}
+
+func (c *localRedconConn) WriteBulkFrom(n int64, rb io.Reader) {
+	panic("unsupported")
+}
+
+type memoryLogStore struct {
+	mu  sync.Mutex
+	log *btree.BTreeG[raft.Log]
+}
+
+func newMemoryLogStore(dir string) (*memoryLogStore, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	err := os.WriteFile(filepath.Join(dir, "LOGSTORE"), []byte("Memory"), 0600)
+	if err != nil {
+		return nil, err
+	}
+	store := new(memoryLogStore)
+	store.log = btree.NewBTreeGOptions(func(a, b raft.Log) bool {
+		return a.Index < b.Index
+	}, btree.Options{
+		Degree:  256,
+		NoLocks: true,
+	})
+	return store, nil
+}
+
+func (store *memoryLogStore) FirstIndex() (uint64, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	log, ok := store.log.Min()
+	if !ok {
+		return 0, nil
+	}
+	return log.Index, nil
+}
+
+func (store *memoryLogStore) LastIndex() (uint64, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	log, ok := store.log.Max()
+	if !ok {
+		return 0, nil
+	}
+	return log.Index, nil
+}
+
+func (store *memoryLogStore) GetLog(index uint64, log *raft.Log) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	log0, ok := store.log.Get(raft.Log{Index: index})
+	if !ok {
+		return raft.ErrLogNotFound
+	}
+	*log = log0
+	return nil
+}
+func (store *memoryLogStore) StoreLog(log *raft.Log) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.log.Load(*log)
+	return nil
+}
+func (store *memoryLogStore) StoreLogs(logs []*raft.Log) error {
+	for _, log := range logs {
+		store.StoreLog(log)
+	}
+	return nil
+}
+func (store *memoryLogStore) DeleteRange(min, max uint64) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var opts btree.DeleteRangeOptions
+	opts.MaxInclusive = true
+	opts.NoReturn = true
+	store.log.DeleteRange(raft.Log{Index: min}, raft.Log{Index: max}, &opts)
+	return nil
+}
+
+func writeAtomic(path string, data []byte) (err error) {
+	var f *os.File
+	if f, err = os.Create(path + "-work"); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(path + "-work")
+		}
+	}()
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(path+"-work", path)
+}
+
+// jsonStableStore is a raft.StableStore that stores key/values in a single
+// JSON document 'stable.json'.
+type jsonStableStore struct {
+	mu   sync.Mutex
+	json string
+	path string
+}
+
+func newJSONStableStore(path string) (*jsonStableStore, error) {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return nil, err
+	}
+	store := new(jsonStableStore)
+	store.path = filepath.Join(path, "stable.json")
+	data, err := os.ReadFile(store.path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+	} else {
+		store.json = strings.TrimSpace(string(data))
+		if store.json == "" {
+			store.json = "{}"
+		}
+		if !gjson.Valid(store.json) {
+			return nil, errors.New("invalid json")
+		}
+		if !gjson.Parse(store.json).IsObject() {
+			return nil, errors.New("json not an object")
+		}
+	}
+	return store, nil
+}
+
+func (store *jsonStableStore) Set(key []byte, val []byte) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	json2, _ := sjson.Set(store.json, string(key), string(val))
+	store.json = string(pretty.Pretty([]byte(json2)))
+	return writeAtomic(store.path, []byte(store.json))
+}
+
+func (store *jsonStableStore) Get(key []byte) ([]byte, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return []byte(gjson.Get(store.json, string(key)).String()), nil
+}
+
+func (store *jsonStableStore) SetUint64(key []byte, val uint64) error {
+	return store.Set(key, []byte(strconv.FormatUint(val, 10)))
+}
+
+func (store *jsonStableStore) GetUint64(key []byte) (uint64, error) {
+	val, err := store.Get(key)
+	if err != nil || len(val) == 0 {
+		return 0, nil
+	}
+	return strconv.ParseUint(string(val), 10, 64)
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// wal log store (using https://github.com/tidwall/wal
+
+type walLogStore struct {
+	log *wal.Log
+}
+
+func newWALLogStore(dir string, nosync bool) (*walLogStore, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	err := os.WriteFile(filepath.Join(dir, "LOGSTORE"), []byte("WAL"), 0600)
+	if err != nil {
+		return nil, err
+	}
+	var opts wal.Options
+	opts.NoSync = nosync
+	log, err := wal.Open(dir, &opts)
+	if err != nil {
+		return nil, err
+	}
+	store := new(walLogStore)
+	store.log = log
+	return store, nil
+}
+
+func (store *walLogStore) FirstIndex() (uint64, error) {
+	return store.log.FirstIndex()
+}
+
+func (store *walLogStore) LastIndex() (uint64, error) {
+	return store.log.LastIndex()
+}
+
+// Decode reverses the encode operation on a byte slice input
+func decodeLog(buf []byte, log *raft.Log) error {
+	if len(buf) < 25 {
+		return ErrCorrupt
+	}
+	log.Index = binary.LittleEndian.Uint64(buf[0:8])
+	log.Term = binary.LittleEndian.Uint64(buf[8:16])
+	log.Type = raft.LogType(buf[16])
+	log.Data = make([]byte, binary.LittleEndian.Uint64(buf[17:25]))
+	if len(buf[25:]) < len(log.Data) {
+		return ErrCorrupt
+	}
+	copy(log.Data, buf[25:])
+	return nil
+}
+
+// Encode writes an encoded object to a new bytes buffer
+func appendEncodeLog(dst []byte, log *raft.Log) []byte {
+	var num [8]byte
+	binary.LittleEndian.PutUint64(num[:], log.Index)
+	dst = append(dst, num[:]...)
+	binary.LittleEndian.PutUint64(num[:], log.Term)
+	dst = append(dst, num[:]...)
+	dst = append(dst, byte(log.Type))
+	binary.LittleEndian.PutUint64(num[:], uint64(len(log.Data)))
+	dst = append(dst, num[:]...)
+	dst = append(dst, log.Data...)
+	return dst
+}
+
+func (store *walLogStore) GetLog(index uint64, log *raft.Log) error {
+	data, err := store.log.Read(index)
+	if err != nil {
+		if err == wal.ErrNotFound {
+			return raft.ErrLogNotFound
+		}
+		return err
+	}
+	return decodeLog(data, log)
+}
+
+func (store *walLogStore) StoreLog(log *raft.Log) error {
+	return store.StoreLogs([]*raft.Log{log})
+}
+
+func (store *walLogStore) StoreLogs(logs []*raft.Log) error {
+	var batch wal.Batch
+	var data []byte
+	for _, log := range logs {
+		data = appendEncodeLog(data[:0], log)
+		batch.Write(log.Index, data)
+	}
+	return store.log.WriteBatch(&batch)
+}
+
+func (store *walLogStore) DeleteRange(min, max uint64) error {
+	return store.log.TruncateFront(max + 1)
+}
+
+func runPromotionWatcher(ra *raftWrap) {
+	ra.sufmu.Lock()
+	var suffrage raft.ServerSuffrage = -1
+loop:
+	for {
+		id := raft.ServerID(ra.conf.NodeID)
+		f := ra.GetConfiguration()
+		if err := f.Error(); err == nil {
+			for _, s := range f.Configuration().Servers {
+				if s.ID == id {
+					if s.Suffrage != suffrage {
+						if suffrage != -1 {
+							ra.sufmu.Lock()
+						}
+						ra.suf = s.Suffrage
+						ra.sufmu.Unlock()
+						suffrage = s.Suffrage
+					}
+					time.Sleep(time.Second / 4)
+					continue loop
+				}
+			}
+		}
+		time.Sleep(time.Second / 20)
+	}
+}
+
+func (ra *raftWrap) Voter() bool {
+	ra.sufmu.Lock()
+	s := ra.suf.String()
+	ra.sufmu.Unlock()
+	return s == "Voter"
 }

@@ -81,9 +81,6 @@ github.com/alicebob/miniredis/v2/metro
 github.com/alicebob/miniredis/v2/proto
 github.com/alicebob/miniredis/v2/server
 github.com/alicebob/miniredis/v2/size
-# github.com/armon/go-metrics v0.4.1
-## explicit; go 1.12
-github.com/armon/go-metrics
 # github.com/aws/aws-sdk-go v1.55.8
 ## explicit; go 1.19
 github.com/aws/aws-sdk-go/aws
@@ -349,8 +346,8 @@ github.com/edsrzf/mmap-go
 # github.com/facebookgo/atomicfile v0.0.0-20151019160806-2de1f203e7d5
 ## explicit
 github.com/facebookgo/atomicfile
-# github.com/fatih/color v1.15.0
-## explicit; go 1.17
+# github.com/fatih/color v1.19.0
+## explicit; go 1.25.0
 github.com/fatih/color
 # github.com/felixge/httpsnoop v1.0.4
 ## explicit; go 1.13
@@ -448,14 +445,13 @@ github.com/hashicorp/go-hclog
 # github.com/hashicorp/go-immutable-radix v1.3.1
 ## explicit
 github.com/hashicorp/go-immutable-radix
-# github.com/hashicorp/go-metrics v0.5.4
-## explicit; go 1.12
+# github.com/hashicorp/go-metrics v0.7.0
+## explicit; go 1.25.0
 github.com/hashicorp/go-metrics
-github.com/hashicorp/go-metrics/compat
 # github.com/hashicorp/go-msgpack v1.1.5
 ## explicit; go 1.13
-# github.com/hashicorp/go-msgpack/v2 v2.1.2
-## explicit; go 1.19
+# github.com/hashicorp/go-msgpack/v2 v2.1.5
+## explicit; go 1.24.0
 github.com/hashicorp/go-msgpack/v2/codec
 # github.com/hashicorp/go-uuid v1.0.3
 ## explicit
@@ -468,11 +464,11 @@ github.com/hashicorp/golang-lru/simplelru
 github.com/hashicorp/golang-lru/v2
 github.com/hashicorp/golang-lru/v2/internal
 github.com/hashicorp/golang-lru/v2/simplelru
-# github.com/hashicorp/raft v1.7.3
-## explicit; go 1.20
+# github.com/hashicorp/raft v1.8.0
+## explicit; go 1.25.0
 github.com/hashicorp/raft
-# github.com/hashicorp/raft-boltdb/v2 v2.3.1
-## explicit; go 1.20
+# github.com/hashicorp/raft-boltdb/v2 v2.4.2
+## explicit; go 1.26.0
 github.com/hashicorp/raft-boltdb/v2
 # github.com/hsanjuan/ipfs-lite v1.8.6
 ## explicit; go 1.25
@@ -792,7 +788,7 @@ github.com/jmespath/go-jmespath
 # github.com/joho/godotenv v1.5.1
 ## explicit; go 1.12
 github.com/joho/godotenv
-# github.com/klauspost/compress v1.20.2
+# github.com/klauspost/compress v1.20.5
 ## explicit; go 1.25
 github.com/klauspost/compress
 github.com/klauspost/compress/fse
@@ -800,6 +796,7 @@ github.com/klauspost/compress/huff0
 github.com/klauspost/compress/internal/cpuinfo
 github.com/klauspost/compress/internal/le
 github.com/klauspost/compress/internal/race
+github.com/klauspost/compress/internal/regmask
 github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/s2
 github.com/klauspost/compress/snappy
@@ -1006,11 +1003,11 @@ github.com/libp2p/zeroconf/v2
 # github.com/marten-seemann/tcp v0.0.0-20210406111302-dfbc87cc63fd
 ## explicit; go 1.15
 github.com/marten-seemann/tcp
-# github.com/mattn/go-colorable v0.1.13
-## explicit; go 1.15
+# github.com/mattn/go-colorable v0.1.15
+## explicit; go 1.18
 github.com/mattn/go-colorable
-# github.com/mattn/go-isatty v0.0.20
-## explicit; go 1.15
+# github.com/mattn/go-isatty v0.0.24
+## explicit; go 1.20
 github.com/mattn/go-isatty
 # github.com/mattn/go-sqlite3 v1.14.52
 ## explicit; go 1.21
@@ -1398,19 +1395,25 @@ github.com/syndtr/goleveldb/leveldb/opt
 github.com/syndtr/goleveldb/leveldb/storage
 github.com/syndtr/goleveldb/leveldb/table
 github.com/syndtr/goleveldb/leveldb/util
-# github.com/tidwall/btree v1.8.1
+# github.com/tidwall/btree v1.8.2
 ## explicit; go 1.20
 github.com/tidwall/btree
-# github.com/tidwall/match v1.1.1
+# github.com/tidwall/gjson v1.20.6
+## explicit; go 1.23
+github.com/tidwall/gjson
+# github.com/tidwall/match v1.2.0
 ## explicit; go 1.15
 github.com/tidwall/match
+# github.com/tidwall/pretty v1.3.1
+## explicit; go 1.16
+github.com/tidwall/pretty
 # github.com/tidwall/raft-leveldb v0.2.1
 ## explicit; go 1.16
 github.com/tidwall/raft-leveldb
-# github.com/tidwall/redcon v1.6.2
-## explicit; go 1.15
+# github.com/tidwall/redcon v1.6.4
+## explicit; go 1.20
 github.com/tidwall/redcon
-# github.com/tidwall/redlog/v2 v2.0.4
+# github.com/tidwall/redlog/v2 v2.0.5
 ## explicit; go 1.15
 github.com/tidwall/redlog/v2
 # github.com/tidwall/rtime v0.2.0
@@ -1419,9 +1422,18 @@ github.com/tidwall/rtime
 # github.com/tidwall/sds v0.3.0
 ## explicit; go 1.18
 github.com/tidwall/sds
-# github.com/tidwall/uhaha v0.11.3 => github.com/IceFireDB/uhaha v0.12.1
-## explicit; go 1.23.0
+# github.com/tidwall/sjson v1.2.11
+## explicit; go 1.23
+github.com/tidwall/sjson
+# github.com/tidwall/tinylru v1.1.0
+## explicit; go 1.14
+github.com/tidwall/tinylru
+# github.com/tidwall/uhaha v0.14.3
+## explicit; go 1.26.0
 github.com/tidwall/uhaha
+# github.com/tidwall/wal v1.2.1
+## explicit; go 1.13
+github.com/tidwall/wal
 # github.com/ucarion/urlpath v0.0.0-20200424170820-7ccc79b76bbb
 ## explicit; go 1.12
 github.com/ucarion/urlpath
@@ -1467,9 +1479,12 @@ github.com/zeebo/blake3/internal/alg/hash/hash_avx2
 github.com/zeebo/blake3/internal/alg/hash/hash_pure
 github.com/zeebo/blake3/internal/consts
 github.com/zeebo/blake3/internal/utils
-# go.etcd.io/bbolt v1.3.5
-## explicit; go 1.12
+# go.etcd.io/bbolt v1.4.1
+## explicit; go 1.23
 go.etcd.io/bbolt
+go.etcd.io/bbolt/errors
+go.etcd.io/bbolt/internal/common
+go.etcd.io/bbolt/internal/freelist
 # go.opencensus.io v0.24.0
 ## explicit; go 1.13
 go.opencensus.io/internal/tagencoding
@@ -1632,7 +1647,6 @@ golang.org/x/crypto/ocsp
 golang.org/x/crypto/salsa20
 golang.org/x/crypto/salsa20/salsa
 golang.org/x/crypto/sha3
-golang.org/x/crypto/ssh/terminal
 # golang.org/x/exp v0.0.0-20260718201538-764159d718ef
 ## explicit; go 1.25.0
 golang.org/x/exp/constraints
@@ -1879,3 +1893,4 @@ lukechampine.com/blake3
 lukechampine.com/blake3/bao
 lukechampine.com/blake3/guts
 # github.com/ceramicnetwork/go-dag-jose v0.1.0 => github.com/IceFireDB/go-dag-jose v1.0.2
+# github.com/tidwall/uhaha v0.11.3 => github.com/IceFireDB/uhaha v0.12.1
