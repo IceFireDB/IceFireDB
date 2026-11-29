@@ -173,6 +173,10 @@ e2e suite dropped to 60 s.
 | Live run: session isolation | same | `sql_mode`/db/user-variable all default for the next clients |
 | Live run: private peers | same | 1–2 peers (was 131) |
 | Live run: bulk | same | 200/200 autocommit writes replicated |
+| Live run: temp-table precision | same | temp write not published, permanent write in the same session published + applied, `INSERT INTO audit.t` published while a temporary `t` shadows the name |
+| Merge with `main` (`9971ac68`, the go-sqlite3 bump) | `git merge origin/main` | no conflicts; `go build ./...`, `go vet`, `go test -race ./IceFireDB-SQLProxy/...`, `go test .`, `go test ./IceFireDB-SQLite/internal/sqlite/...` all pass |
+| CI on the merged tree (`be1b6029`) | Test run [46265803607](https://github.com/IceFireDB/IceFireDB/actions/runs/46265803607) / Build [46265803597](https://github.com/IceFireDB/IceFireDB/actions/runs/46265803597) | **44/44 test jobs success, 0 failures** (incl. both SQLProxy jobs); 5/5 build jobs success |
+| PR state | GitHub API | `mergeable: true`, `mergeable_state: clean`, 15 commits, 41 files, +5734/−391 |
 
 Environment notes: `GOSUMDB=off` blocks the Go 1.27.3 toolchain download, so every module command
 ran with `GOSUMDB=sum.golang.org`. `driver/ipfs-synckv` fails on `origin/main` as well
