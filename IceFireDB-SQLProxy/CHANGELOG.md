@@ -22,6 +22,12 @@ connection.
   Unset values keep the old permissive behaviour and log a warning.
 - `p2p.bootstrapPeers`: explicit peer multiaddrs for private clusters, which disables public DHT
   discovery and makes startup deterministic.
+- `p2p.disablePublicDiscovery`: keeps a node off the public IPFS DHT even when no
+  `bootstrapPeers` are configured (single-node trials, out-of-band dials). In private mode the
+  node runs the DHT as a client with no bootstrap peers and installs no pubsub discovery, so it
+  never dials the public network on its own.
+- `sqlproxy_replication_skipped_total{reason="session_local"}`: counts writes kept local because
+  they target a session-local temporary table.
 - `userlist[].role` (`admin` by default, or `readonly`), which routes a tenant to the readonly
   upstream pool.
 - `server.idleTimeout` and `server.writeTimeout` to drop stalled clients.
@@ -70,7 +76,45 @@ connection.
 - **The publish path blocked client writes** on an unbuffered channel; publishing is now
   non-blocking and reports drops.
 - **The server never reported `SERVER_STATUS_AUTOCOMMIT`**, so clients that track the session
-  state believed autocommit was off.
+  state believed autocommit was off. It is now the initial status flag, and it is updated when
+  the upstream connection's autocommit mode changes.
+- **Writes rolled back under `SET autocommit=0` were replicated.** The state machine only tracked
+  explicit `BEGIN`, so JDBC/PDO-style sessions (autocommit off, `INSERT`, `ROLLBACK`) published
+  every write before its transaction ended. Implicit transactions are now detected from the
+  upstream connection's status flags, buffered like explicit ones, and flushed at `COMMIT`, at
+  the implicit commit of `SET autocommit=1`, or at DDL.
+- **`ROLLBACK TO SAVEPOINT` still replicated the undone writes.** Savepoints are now tracked with
+  their buffer position, so the batch is truncated to the savepoint; `RELEASE SAVEPOINT` and a
+  repeated `BEGIN` (which commits implicitly) are handled the same way.
+- **DDL inside a transaction published the pre-DDL batch after the DDL.** MySQL commits the
+  open transaction before executing DDL, so the buffered writes are now published first and the
+  DDL is published on its own, matching what the local server actually committed.
+- **A write against a temporary table was published and failed on every peer.** Temporary tables
+  are created on one upstream connection and never exist on a peer; writes touching them are now
+  recognised and kept local, and `CREATE/DROP TEMPORARY TABLE` is classified as session state
+  instead of a replicated write.
+- **One tenant's session state leaked into the next tenant.** A pooled connection handed to a new
+  client could carry the previous client's `USE`, `SET sql_mode`, user variables and temporary
+  tables. Checkout now issues `COM_RESET_CONNECTION` and re-selects the pool's database, falling
+  back to explicit resets on servers that predate the command.
+- **A node configured with `bootstrapPeers` still joined the public IPFS DHT.** The DHT was a
+  server with the default public bootstrap peers and pubsub discovery was installed regardless of
+  mode, so a "private" cluster advertised itself on the public network and waited ~30s on service
+  advertisement. Private mode now uses a client-mode DHT with no public bootstrap peers and no
+  discovery.
+- **`GRANT`/`REVOKE`/`CREATE USER`/`SET GLOBAL` were replicated as data writes**, so account and
+  server changes were replayed on peers. They are now admin statements: node-local, refused to
+  read-only tenants, never published.
+- **Signed messages could be replayed indefinitely.** The HMAC covered the timestamp but nothing
+  checked it; a signed envelope older or newer than 15 minutes is now refused
+  (`…{reason="stale"}`), independent of the de-duplication ring.
+- **Shutdown could panic a serving node.** Tracking a client connection happened inside the
+  connection goroutine, so a drain could observe a zero counter and then a late `Done` panicked
+  the process. Registration now happens in the accept loop before the goroutine starts.
+- **The debug endpoints were started after p2p bring-up**, leaving `/healthz` unavailable during
+  the (potentially slow) DHT phase. They now start first.
+- **`make docker` built from the wrong context** (`-f Dockerfile .` while the file says the
+  context is the repository root); it now builds with the root as context.
 - `go vet ./...` failures (unreachable code) and the dead `NewMySQLProxy` constructor.
 - A configuration file that could not be read panicked with a stack trace; it now produces a
   readable error and exit code 1.

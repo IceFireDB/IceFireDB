@@ -19,9 +19,21 @@ Read this before putting data behind it.
 
 - A write that succeeded locally is published to the admin topic exactly once, in the order it
   was executed on that connection.
-- A transaction (`BEGIN` … `COMMIT`) is published as one batch and applied atomically on each
-  peer: peers see the whole transaction or none of it, never half.
-- A rolled back transaction, or a statement that failed locally, is never published.
+- A transaction is published as one batch and applied atomically on each peer: peers see the
+  whole transaction or none of it, never half. That covers both `BEGIN` … `COMMIT` and the
+  implicit transaction a session gets from `SET autocommit=0`, which is how JDBC, PDO and most
+  ORMs run.
+- `ROLLBACK`, `ROLLBACK TO SAVEPOINT` and a statement that failed locally never publish anything:
+  the buffered batch is truncated or discarded, not replayed.
+- A statement that changes schema (DDL) is published on its own, after the writes MySQL
+  implicitly committed before it, so a peer applies the same order the local server did.
+- Writes against a temporary table stay on the node: they are counted in
+  `sqlproxy_replication_skipped_total{reason="session_local"}` instead of failing on peers.
+- One client never inherits another client's session: a pooled upstream connection is reset
+  (`COM_RESET_CONNECTION`) and re-selected to the pool's database on checkout.
+- A private node does not join the public network: with `p2p.bootstrapPeers` or
+  `p2p.disablePublicDiscovery` the DHT runs as a client without public bootstrap peers and
+  gossipsub discovery is off.
 - Inbound messages are authenticated (HMAC-SHA256) when `p2p.authToken` is set, restricted by
   `p2p.allowedPeers` when configured, size-bounded, and limited to data-changing statements.
 - A read-only tenant cannot write, at either end of the connection.
@@ -37,11 +49,16 @@ Read this before putting data behind it.
   (`sqlproxy_replication_publish_dropped_total`, `sqlproxy_replication_apply_failed_total`) and
   is your problem to reconcile — the proxies will not do it.
 - Peers apply statements as SQL text, so a statement whose meaning depends on session state
-  (`SET` variables, `NO_BACKSLASH_ESCAPES`, temporary tables) may behave differently on a peer.
+  (`SET` variables, `NO_BACKSLASH_ESCAPES`) may behave differently on a peer. Session statements,
+  DCL (`GRANT`, `REVOKE`, `CREATE USER`) and `SET GLOBAL` are never replicated.
 - Prepared statements are replicated with their arguments inlined as literals. `NULL`, strings,
   numbers, binary values and times are handled; unusual types are refused rather than guessed.
 - DDL replicates like DML, but MySQL commits implicitly before DDL, so a DDL statement inside a
-  transaction splits it on the peer too.
+  transaction splits it on both sides. The proxy publishes the committed batch first and the DDL
+  second, which matches the local server, but the transaction boundary is gone either way.
+- A signed message is only accepted inside a ±15 minute window (`…{reason="stale"}`). A peer that
+  was unreachable for longer than that would have missed the write anyway; the window exists to
+  make replays harmless, and it requires clocks that are roughly in sync.
 - Multi-statement queries (`INSERT …; INSERT …`) replicate as one message and are applied in
   order, but transaction control statements inside such a batch are not tracked.
 - Nodes of different major versions do not replicate to each other: a 1.0.0 node rejects the
@@ -108,6 +125,7 @@ malformed file is reported and the process exits.
 | `p2p.authToken` | empty | Shared HMAC-SHA256 secret. **Set it in any network you do not fully control** |
 | `p2p.allowedPeers` | empty | libp2p peer IDs allowed to publish to this node |
 | `p2p.bootstrapPeers` | empty | Multiaddrs dialled at startup; disables public DHT discovery |
+| `p2p.disablePublicDiscovery` | `false` | Keep the node off the public IPFS DHT even with no `bootstrapPeers` |
 
 `mysql.readonly.addr` is required as soon as a tenant has `role: readonly` — the proxy refuses
 to start rather than silently serving a read-only tenant from the admin pool.
@@ -118,6 +136,9 @@ to start rather than silently serving a read-only tenant from the admin pool.
   execute against its MySQL. The proxy logs a warning at startup; it does not fail closed, so
   existing deployments keep working. Set the token.
 - `p2p.allowedPeers` narrows the sender set to known peer IDs. Both checks are cheap; use both.
+- Set `p2p.disablePublicDiscovery: true` (or configure `p2p.bootstrapPeers`) for a deployment
+  that should not be discoverable on the public IPFS network. Without either, the node serves
+  the public DHT and advertises itself.
 - `/healthz` and `/metrics` listen on loopback only. They expose schema-independent state (pool
   counts, replication counters), not query text.
 - Passwords in the configuration file are plain text, as they are in the file for every other
