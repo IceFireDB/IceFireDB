@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"strings"
 
 	"github.com/spf13/viper"
 )
@@ -95,6 +96,13 @@ func InitConfig(path string) error {
 
 	if err := viper.Unmarshal(defaultConfig); err != nil {
 		return fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	// An empty server.addr would make net.Listen bind every interface on a random
+	// port, which looks like a successful start and is impossible to connect to. Fail
+	// with an explanation instead.
+	if strings.TrimSpace(defaultConfig.Server.Addr) == "" {
+		return fmt.Errorf("config %s: server.addr is required (for example \":33306\" to serve on all interfaces, or \"127.0.0.1:33306\" for loopback only)", path)
 	}
 
 	if net.ParseIP(defaultConfig.P2P.NodeHostIP) == nil {

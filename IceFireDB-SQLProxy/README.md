@@ -107,7 +107,7 @@ malformed file is reported and the process exits.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `server.addr` | `127.0.0.1:11001` | Address the proxy listens on for MySQL clients |
+| `server.addr` | **required** | Address the proxy listens on for MySQL clients. The shipped config uses `:33306` (every interface); use `127.0.0.1:33306` to bind loopback only |
 | `server.idleTimeout` | `0` (never) | Seconds a client may stay silent before it is disconnected |
 | `server.writeTimeout` | `0` (unlimited) | Seconds allowed to write one response |
 | `debug.enable` | `false` | Serve `/healthz` and `/metrics` |
@@ -121,7 +121,7 @@ malformed file is reported and the process exits.
 | `p2p.adminTopic` | — | Topic that carries replicated writes |
 | `p2p.readonlyTopic` | — | Reserved for a read-only replication channel |
 | `p2p.serviceDiscoverMode` | `advertise` | `advertise` (service discovery) or `announce` (DHT providers) |
-| `p2p.nodeHostIp` / `nodeHostPort` | `0.0.0.0` / `0` | Address this node listens on; `0` picks a random port |
+| `p2p.nodeHostIp` / `nodeHostPort` | `0.0.0.0` / `0` | libp2p listen address; `0` picks a random port. The proxy listens for both TCP and QUIC/UDP on that port number |
 | `p2p.authToken` | empty | Shared HMAC-SHA256 secret. **Set it in any network you do not fully control** |
 | `p2p.allowedPeers` | empty | libp2p peer IDs allowed to publish to this node |
 | `p2p.bootstrapPeers` | empty | Multiaddrs dialled at startup; disables public DHT discovery |
@@ -129,6 +129,18 @@ malformed file is reported and the process exits.
 
 `mysql.readonly.addr` is required as soon as a tenant has `role: readonly` — the proxy refuses
 to start rather than silently serving a read-only tenant from the admin pool.
+
+## Ports
+
+| Port | Where from | What |
+| --- | --- | --- |
+| `33306` (TCP) | `server.addr` | The MySQL protocol clients connect to. Plaintext unless the client requests TLS and the proxy presents its generated certificate, so bind it to loopback or a private network |
+| `17878` (TCP) | `debug.port` | `/healthz` and `/metrics`; **always bound to `127.0.0.1`**, never exposed |
+| random or `p2p.nodeHostPort` (TCP + UDP/QUIC) | libp2p | Replication gossip between proxies. Put the multiaddr that `/healthz` reports (`p2p.addrs`) into the peer's `p2p.bootstrapPeers` |
+| `3306` (TCP) | `mysql.admin.addr` / `mysql.readonly.addr` | The upstream MySQL the proxy connects to; not a listener of this process |
+
+`/healthz` reports the effective p2p addresses, and the startup log line
+`serving MySQL protocol on <addr>` reports the client port.
 
 ## Security
 
