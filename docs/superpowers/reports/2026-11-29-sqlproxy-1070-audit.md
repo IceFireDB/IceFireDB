@@ -4,6 +4,10 @@
 **Scope:** PR [#1070](https://github.com/IceFireDB/IceFireDB/pull/1070) (`feat(sqlproxy): release 1.0.0
 with a trustworthy replication path`), 38 files, +4315/−370, six signed-off commits, head
 `680a27db`, base `a51a09f0`.
+**Deliverable:** the decision document for this audit is
+[`2026-11-29-sqlproxy-1.0.0-upgrade-roi-report.docx`](2026-11-29-sqlproxy-1.0.0-upgrade-roi-report.docx)
+(why upgrade, how it works now, ROI model); this file is the engineering evidence behind it.
+
 **Method:** read the whole replication path line by line, then prove every claim against a real
 MySQL 8.0.46 instance, two live proxy processes and a MySQL-protocol client. Everything below has
 a reproduction and, where fixed, a regression test.
