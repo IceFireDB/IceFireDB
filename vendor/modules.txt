@@ -1295,7 +1295,7 @@ github.com/quic-go/quic-go/quicvarint
 # github.com/quic-go/webtransport-go v0.13.0
 ## explicit; go 1.26.0
 github.com/quic-go/webtransport-go
-# github.com/redis/go-redis/v9 v9.24.0
+# github.com/redis/go-redis/v9 v9.24.1
 ## explicit; go 1.26.0
 github.com/redis/go-redis/v9
 github.com/redis/go-redis/v9/auth
