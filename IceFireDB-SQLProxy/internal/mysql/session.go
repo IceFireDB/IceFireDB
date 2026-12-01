@@ -29,9 +29,13 @@ type session struct {
 	// autocommitOff mirrors the upstream connection's autocommit flag. It is read
 	// from the server status flags after every statement, not configured.
 	autocommitOff bool
-	// savepoints maps a lower-cased savepoint name to the number of buffered
-	// statements present when it was created, so ROLLBACK TO can truncate the batch.
-	savepoints map[string]int
+	// savepoints maps a lower-cased savepoint name to the batch position and the
+	// creation order at which it was made, so ROLLBACK TO can truncate the batch and
+	// both statements can drop exactly the savepoints created after it — even when
+	// several share the same position ("SAVEPOINT a; SAVEPOINT b").
+	savepoints map[string]savepoint
+	// savepointOrder numbers the savepoints so "later than" is well defined.
+	savepointOrder int
 	// tempTables holds the lower-cased names of the temporary tables this session
 	// created on its upstream connection. A write that touches one of them is
 	// session-local: replicating it would either fail on a peer or, worse, hit a
@@ -97,16 +101,32 @@ func (s *session) referencesTempTable(statement string) bool {
 	return false
 }
 
-// reset drops any open transaction, its buffered statements and its savepoints.
-// Temporary tables are a property of the upstream connection (which is reset on
-// checkout), so they are dropped here too.
-// autocommitOff is a property of the upstream connection and deliberately survives a
-// COMMIT: a client that disabled autocommit stays in that mode until it says otherwise.
-func (s *session) reset() {
+// resetForTransaction drops the open transaction, its buffered statements and its
+// savepoints. Temporary tables survive: they belong to the upstream connection, not to
+// the transaction, so a COMMIT must not forget them.
+// autocommitOff is a property of the upstream connection and deliberately survives as
+// well: a client that disabled autocommit stays in that mode until it says otherwise.
+func (s *session) resetForTransaction() {
 	s.inTx = false
 	s.buffer = nil
 	s.savepoints = nil
+	s.savepointOrder = 0
+}
+
+// reset drops everything this session remembered, including its temporary tables. It is
+// called when the client disconnects, at which point the upstream connection is reset
+// (COM_RESET_CONNECTION drops the temporary tables server-side).
+func (s *session) reset() {
+	s.resetForTransaction()
 	s.tempTables = nil
+}
+
+// savepoint is one recorded savepoint.
+type savepoint struct {
+	// position is the number of buffered statements when it was created.
+	position int
+	// order is a monotonically increasing creation counter.
+	order int
 }
 
 // addSavepoint records the current batch position under the savepoint name.
@@ -115,9 +135,10 @@ func (s *session) addSavepoint(name string) {
 		return
 	}
 	if s.savepoints == nil {
-		s.savepoints = make(map[string]int)
+		s.savepoints = make(map[string]savepoint)
 	}
-	s.savepoints[name] = len(s.buffer)
+	s.savepointOrder++
+	s.savepoints[name] = savepoint{position: len(s.buffer), order: s.savepointOrder}
 }
 
 // rollbackToSavepoint truncates the batch to the named savepoint and drops the
@@ -126,15 +147,16 @@ func (s *session) rollbackToSavepoint(name string) bool {
 	if name == "" {
 		return false
 	}
-	pos, ok := s.savepoints[name]
+	sp, ok := s.savepoints[name]
 	if !ok {
 		return false
 	}
-	if pos < len(s.buffer) {
-		s.buffer = s.buffer[:pos]
+	if sp.position < len(s.buffer) {
+		s.buffer = s.buffer[:sp.position]
 	}
-	for n, p := range s.savepoints {
-		if p > pos {
+	// MySQL keeps the target savepoint and destroys every savepoint created after it.
+	for n, other := range s.savepoints {
+		if other.order > sp.order {
 			delete(s.savepoints, n)
 		}
 	}
@@ -146,12 +168,13 @@ func (s *session) releaseSavepoint(name string) {
 	if name == "" {
 		return
 	}
-	pos, ok := s.savepoints[name]
+	sp, ok := s.savepoints[name]
 	if !ok {
 		return
 	}
-	for n, p := range s.savepoints {
-		if p >= pos {
+	// RELEASE destroys the named savepoint and every savepoint created after it.
+	for n, other := range s.savepoints {
+		if other.order >= sp.order {
 			delete(s.savepoints, n)
 		}
 	}

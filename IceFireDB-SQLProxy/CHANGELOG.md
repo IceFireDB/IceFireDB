@@ -83,6 +83,12 @@ connection.
   every write before its transaction ended. Implicit transactions are now detected from the
   upstream connection's status flags, buffered like explicit ones, and flushed at `COMMIT`, at
   the implicit commit of `SET autocommit=1`, or at DDL.
+- **`COMMIT` forgot the session's temporary tables**, so a write to one after a commit was published and
+  failed on every peer. Transaction state and session state are now reset separately: a commit clears
+  the batch, and only the upstream connection reset (on checkout or disconnect) drops temporary tables.
+- **Savepoints sharing a buffer position were both kept by `ROLLBACK TO`**, so a later rollback to the
+  newer one replayed part of the batch. Savepoints now carry a creation order, which is what MySQL uses
+  to decide which ones a `ROLLBACK TO`/`RELEASE` destroys.
 - **`ROLLBACK TO SAVEPOINT` still replicated the undone writes.** Savepoints are now tracked with
   their buffer position, so the batch is truncated to the savepoint; `RELEASE SAVEPOINT` and a
   repeated `BEGIN` (which commits implicitly) are handled the same way.

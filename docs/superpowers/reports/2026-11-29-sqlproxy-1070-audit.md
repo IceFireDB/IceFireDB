@@ -38,6 +38,15 @@ Severity is from the point of view of "a user puts data behind this".
 | 13 | Low | `SHOW STATUS`-style state (session charset, default DB) was not restored on checkout | only transaction/autocommit/charset were reset, and only when the cached values disagreed |
 | 14 | Info | E2E suite took 161 s and failed its first run in this environment | node health was blocked behind DHT advertising, and a public-DHT node is not reproducible off a public network |
 
+### 1.1 Two more findings from the final re-check (both introduced by the fixes above, both fixed)
+
+| # | Severity | Finding | Evidence |
+|---|----------|---------|----------|
+| 14 | High | `COMMIT` cleared the session's temporary-table bookkeeping, so a write to a temporary table **after** a `COMMIT` was published and failed on every peer | `CREATE TEMPORARY TABLE tt; BEGIN; INSERT INTO t; COMMIT; INSERT INTO tt` → peer `apply_failed` grew, `ERROR 1146` |
+| 15 | Medium | Savepoints that share a buffer position (`SAVEPOINT a; SAVEPOINT b`) were both kept by `ROLLBACK TO a`, so a later `ROLLBACK TO b` would replay b's portion | unit test `TestSavepointOrderDistinguishesEqualPositions` reproduced on the position-based map |
+
+Root cause of 14: transaction state and session state were cleared by the same `reset()`. They are now split — `resetForTransaction()` on COMMIT/ROLLBACK/BEGIN, full `reset()` only when the client disconnects (the upstream connection is reset then, which is what drops the temporary tables). Root cause of 15: savepoints were tracked by buffer position alone; they now carry a creation order as well, which is what MySQL uses to decide which ones a `ROLLBACK TO`/`RELEASE` destroys.
+
 ### What the PR gets right (verified, not assumed)
 
 - Prepared statements: arguments are inlined as literals; `INSERT … VALUES (?,?)` reaches the peer.
@@ -147,6 +156,8 @@ e2e suite dropped to 60 s.
 | Commit | Subject |
 |---|---|
 | 1 | `fix(sqlproxy): replicate only what the upstream actually committed` (implicit transactions, savepoints, DDL ordering, temporary tables, DCL/global SET, autocommit status) |
+| 1a | `fix(sqlproxy): match temporary tables by table position only` (the first version of the check would have skipped real writes) |
+| 1b | `fix(sqlproxy): keep session state across a COMMIT and order savepoints` (findings 14 and 15) |
 | 2 | `fix(sqlproxy): isolate pooled upstream sessions per tenant` |
 | 3 | `fix(sqlproxy): isolate pooled upstream sessions per tenant` |
 | 4 | `fix(sqlproxy): classify DCL and server-wide SET as node-local` |

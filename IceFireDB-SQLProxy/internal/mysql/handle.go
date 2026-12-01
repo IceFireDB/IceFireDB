@@ -283,14 +283,14 @@ func (h *Handle) afterExecute(c *server.Conn, cls sqlClassification, statement s
 		if s.inTx || len(s.buffer) > 0 {
 			h.flushBuffer(c)
 		}
-		s.reset()
+		s.resetForTransaction()
 		s.inTx = true
 		setTransactionStatus(c, true)
 	case txnCommit:
 		h.flushBuffer(c)
 		setTransactionStatus(c, false)
 	case txnRollback:
-		s.reset()
+		s.resetForTransaction()
 		setTransactionStatus(c, false)
 	case txnRollbackTo:
 		if !s.rollbackToSavepoint(name) {
@@ -416,12 +416,13 @@ func (h *Handle) upstreamState() (known bool, auto bool, inTx bool) {
 }
 
 // flushBuffer publishes the buffered writes as one transaction message and clears the
-// transaction state. An empty buffer only resets the state.
+// transaction state. An empty buffer only resets the state; the session's temporary
+// tables are untouched, because a COMMIT does not drop them.
 func (h *Handle) flushBuffer(c *server.Conn) {
 	if len(h.session.buffer) > 0 {
 		h.emitMessage(newReplicationMessage(messageKindTxn, h.session.role, h.session.buffer))
 	}
-	h.session.reset()
+	h.session.resetForTransaction()
 	setTransactionStatus(c, false)
 }
 

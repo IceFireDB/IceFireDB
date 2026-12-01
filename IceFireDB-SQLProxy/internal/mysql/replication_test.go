@@ -187,6 +187,62 @@ func TestQualifiedTableIsStillReplicated(t *testing.T) {
 	}
 }
 
+// TestTempTablesSurviveCommit guards the split between transaction state and session
+// state: COMMIT clears the batch but must not forget the session's temporary tables,
+// which only the upstream connection reset drops.
+func TestTempTablesSurviveCommit(t *testing.T) {
+	h, got := newTestHandle(roleAdmin)
+	run(t, h, "CREATE TEMPORARY TABLE tt (id INT PRIMARY KEY)")
+	run(t, h, "BEGIN", "INSERT INTO t VALUES (1)", "COMMIT")
+	before := len(*got)
+	run(t, h, "INSERT INTO tt VALUES (2)")
+	if len(*got) != before {
+		t.Fatalf("a write to a temporary table was published after COMMIT: %+v", (*got)[before:])
+	}
+}
+
+// TestSavepointOrderDistinguishesEqualPositions covers "SAVEPOINT a; SAVEPOINT b", where
+// both savepoints share a buffer position: order, not position, decides which ones a
+// ROLLBACK TO or RELEASE destroys.
+func TestSavepointOrderDistinguishesEqualPositions(t *testing.T) {
+	h, _ := newTestHandle(roleAdmin)
+	run(t, h, "BEGIN", "SAVEPOINT a", "SAVEPOINT b", "INSERT INTO t VALUES (1)")
+
+	if !h.session.rollbackToSavepoint("a") {
+		t.Fatal("rollback to a should succeed")
+	}
+	if _, ok := h.session.savepoints["b"]; ok {
+		t.Fatal("ROLLBACK TO a must destroy the later savepoint b")
+	}
+	if len(h.session.buffer) != 0 {
+		t.Fatalf("buffer = %v, want the statement after a to be dropped", h.session.buffer)
+	}
+	if _, ok := h.session.savepoints["a"]; !ok {
+		t.Fatal("ROLLBACK TO keeps the target savepoint")
+	}
+
+	// Rolling back to the later savepoint keeps the batch up to it.
+	h2, _ := newTestHandle(roleAdmin)
+	run(t, h2, "BEGIN", "INSERT INTO t VALUES (2)", "SAVEPOINT a", "SAVEPOINT b", "INSERT INTO t VALUES (3)")
+	if !h2.session.rollbackToSavepoint("b") {
+		t.Fatal("rollback to b should succeed")
+	}
+	if len(h2.session.buffer) != 1 || h2.session.buffer[0] != "INSERT INTO t VALUES (2)" {
+		t.Fatalf("buffer = %v, want only the write before the savepoints", h2.session.buffer)
+	}
+	if _, ok := h2.session.savepoints["a"]; !ok {
+		t.Fatal("ROLLBACK TO b must keep the earlier savepoint a")
+	}
+
+	// RELEASE destroys the named savepoint and every later one.
+	h3, _ := newTestHandle(roleAdmin)
+	run(t, h3, "BEGIN", "SAVEPOINT a", "SAVEPOINT b")
+	h3.session.releaseSavepoint("a")
+	if len(h3.session.savepoints) != 0 {
+		t.Fatalf("RELEASE a must drop a and b, got %v", h3.session.savepoints)
+	}
+}
+
 func TestDDLFlushesCommittedBatchFirst(t *testing.T) {
 	h, got := newTestHandle(roleAdmin)
 	run(t, h, "BEGIN", "INSERT INTO t VALUES (1)", "CREATE TABLE u (id INT)")
