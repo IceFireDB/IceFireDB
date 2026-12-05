@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -10,10 +9,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/stats"
+	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/srtp/v3"
 	"github.com/pion/webrtc/v4/internal/util"
@@ -32,9 +35,11 @@ type trackStreams struct {
 	rtcpReadStream  *srtp.ReadStreamSRTCP
 	rtcpInterceptor interceptor.RTCPReader
 
-	repairReadStream    *srtp.ReadStreamSRTP
-	repairInterceptor   interceptor.RTPReader
-	repairStreamChannel chan rtxPacketWithAttributes
+	repairReadStream             *srtp.ReadStreamSRTP
+	repairInterceptor            interceptor.RTPReader
+	repairStreamChannel          chan rtxPacketWithAttributes
+	repairReaderStarted          bool
+	startRepairReaderImmediately bool
 
 	repairRtcpReadStream  *srtp.ReadStreamSRTCP
 	repairRtcpInterceptor interceptor.RTCPReader
@@ -61,8 +66,9 @@ type RTPReceiver struct {
 
 	tracks []trackStreams
 
-	closed, received chan interface{}
-	mu               sync.RWMutex
+	closed               atomic.Bool
+	closedChan, received chan any
+	mu                   sync.RWMutex
 
 	tr *RTPTransceiver
 
@@ -70,6 +76,8 @@ type RTPReceiver struct {
 	api *API
 
 	rtxPool sync.Pool
+
+	log logging.LeveledLogger
 }
 
 // NewRTPReceiver constructs a new RTPReceiver.
@@ -78,19 +86,20 @@ func (api *API) NewRTPReceiver(kind RTPCodecType, transport *DTLSTransport) (*RT
 		return nil, errRTPReceiverDTLSTransportNil
 	}
 
-	r := &RTPReceiver{
-		kind:      kind,
-		transport: transport,
-		api:       api,
-		closed:    make(chan interface{}),
-		received:  make(chan interface{}),
-		tracks:    []trackStreams{},
-		rtxPool: sync.Pool{New: func() interface{} {
+	rtpReceiver := &RTPReceiver{
+		kind:       kind,
+		transport:  transport,
+		api:        api,
+		closedChan: make(chan any),
+		received:   make(chan any),
+		tracks:     []trackStreams{},
+		rtxPool: sync.Pool{New: func() any {
 			return make([]byte, api.settingEngine.getReceiveMTU())
 		}},
+		log: api.settingEngine.LoggerFactory.NewLogger("RTPReceiver"),
 	}
 
-	return r, nil
+	return rtpReceiver, nil
 }
 
 func (r *RTPReceiver) setRTPTransceiver(tr *RTPTransceiver) {
@@ -225,29 +234,44 @@ func (r *RTPReceiver) startReceive(parameters RTPReceiveParameters) error { //no
 			codec,
 			globalParams.HeaderExtensions,
 		)
-		var err error
 
-		//nolint:lll // # TODO refactor
-		if streams.rtpReadStream, streams.rtpInterceptor, streams.rtcpReadStream, streams.rtcpInterceptor, err = r.transport.streamsForSSRC(parameters.Encodings[i].SSRC, *streams.streamInfo); err != nil {
+		result, err := r.transport.streamsForSSRC(parameters.Encodings[i].SSRC, *streams.streamInfo)
+		if err != nil {
 			return err
 		}
+		streams.rtpReadStream = result.rtpReadStream
+		streams.rtpInterceptor = result.rtpInterceptor
+		streams.rtcpReadStream = result.rtcpReadStream
+		streams.rtcpInterceptor = result.rtcpInterceptor
+		streams.startRepairReaderImmediately = streams.startRepairReaderImmediately || result.startRTPReaderImmediately
+		r.maybeStartRepairStreamReader(streams)
 
 		if rtxSsrc := parameters.Encodings[i].RTX.SSRC; rtxSsrc != 0 {
-			streamInfo := createStreamInfo("", rtxSsrc, 0, 0, 0, 0, 0, codec, globalParams.HeaderExtensions)
-			rtpReadStream, rtpInterceptor, rtcpReadStream, rtcpInterceptor, err := r.transport.streamsForSSRC(
+			// See RFC 4588 section 6.3,
+			// NACKs MUST be sent only for the original RTP stream.
+			rtxCodec := codec
+			rtxCodec.RTCPFeedback = nil
+			rtxCodec.MimeType = MimeTypeRTX
+			streamInfo := createStreamInfo("", rtxSsrc, 0, 0, 0, 0, 0, rtxCodec, globalParams.HeaderExtensions)
+			result, err = r.transport.streamsForSSRC(
 				rtxSsrc,
 				*streamInfo,
 			)
 			if err != nil {
 				return err
 			}
+			rtpReadStream := result.rtpReadStream
+			rtpInterceptor := result.rtpInterceptor
+			rtcpReadStream := result.rtcpReadStream
+			rtcpInterceptor := result.rtcpInterceptor
 
-			if err = r.receiveForRtx(
+			if err = r.receiveForRtxInternal(
 				rtxSsrc,
 				"",
 				streamInfo,
 				rtpReadStream,
 				rtpInterceptor,
+				result.startRTPReaderImmediately,
 				rtcpReadStream,
 				rtcpInterceptor,
 			); err != nil {
@@ -272,8 +296,16 @@ func (r *RTPReceiver) Receive(parameters RTPReceiveParameters) error {
 func (r *RTPReceiver) Read(b []byte) (n int, a interceptor.Attributes, err error) {
 	select {
 	case <-r.received:
-		return r.tracks[0].rtcpInterceptor.Read(b, a)
-	case <-r.closed:
+		r.mu.RLock()
+		rtcpInterceptor := r.tracks[0].rtcpInterceptor
+		isSimulcast := len(r.tracks) > 1
+		r.mu.RUnlock()
+		if isSimulcast {
+			r.log.Errorf(useReadSimulcast)
+		}
+
+		return rtcpInterceptor.Read(b, a)
+	case <-r.closedChan:
 		return 0, nil, io.ErrClosedPipe
 	}
 }
@@ -298,7 +330,7 @@ func (r *RTPReceiver) ReadSimulcast(b []byte, rid string) (n int, a interceptor.
 
 		return rtcpInterceptor.Read(b, a)
 
-	case <-r.closed:
+	case <-r.closedChan:
 		return 0, nil, io.ErrClosedPipe
 	}
 }
@@ -342,6 +374,10 @@ func (r *RTPReceiver) haveReceived() bool {
 	}
 }
 
+func (r *RTPReceiver) haveClosed() bool {
+	return r.closed.Load()
+}
+
 // Stop irreversibly stops the RTPReceiver.
 func (r *RTPReceiver) Stop() error { //nolint:cyclop
 	r.mu.Lock()
@@ -349,7 +385,7 @@ func (r *RTPReceiver) Stop() error { //nolint:cyclop
 	var err error
 
 	select {
-	case <-r.closed:
+	case <-r.closedChan:
 		return err
 	default:
 	}
@@ -388,9 +424,106 @@ func (r *RTPReceiver) Stop() error { //nolint:cyclop
 	default:
 	}
 
-	close(r.closed)
+	close(r.closedChan)
+	r.closed.Store(true)
 
 	return err
+}
+
+func (r *RTPReceiver) collectStats(collector *statsReportCollector, statsGetter stats.Getter) {
+	if statsGetter == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Emit inbound-rtp stats for each track
+	mid := ""
+	if r.tr != nil {
+		mid = r.tr.Mid()
+	}
+	now := statsTimestampNow()
+	nowTime := now.Time()
+	for trackIndex := range r.tracks {
+		remoteTrack := r.tracks[trackIndex].track
+		if remoteTrack == nil {
+			continue
+		}
+
+		collector.Collecting()
+
+		inboundID := fmt.Sprintf("inbound-rtp-%d", uint32(remoteTrack.SSRC()))
+		codecID := ""
+		if remoteTrack.codec.statsID != "" {
+			codecID = remoteTrack.codec.statsID
+		}
+
+		inboundStats := InboundRTPStreamStats{
+			Rid:         remoteTrack.RID(),
+			Mid:         mid,
+			Timestamp:   now,
+			Type:        StatsTypeInboundRTP,
+			ID:          inboundID,
+			SSRC:        remoteTrack.SSRC(),
+			Kind:        r.kind.String(),
+			TransportID: "iceTransport",
+			CodecID:     codecID,
+		}
+		r.populateInboundStats(&inboundStats, statsGetter, remoteTrack)
+
+		collector.Collect(inboundID, inboundStats)
+
+		if remoteTrack.Kind() == RTPCodecTypeAudio {
+			r.collectAudioPlayoutStats(collector, nowTime, remoteTrack)
+		}
+	}
+}
+
+func (r *RTPReceiver) populateInboundStats(
+	inboundStats *InboundRTPStreamStats,
+	statsGetter stats.Getter,
+	remoteTrack *TrackRemote,
+) {
+	stats := statsGetter.Get(uint32(remoteTrack.SSRC()))
+	if stats == nil {
+		return
+	}
+
+	// Wrap-around casting by design, with warnings if overflow/underflow is detected.
+	pr := stats.InboundRTPStreamStats.PacketsReceived
+	if pr > math.MaxUint32 {
+		r.log.Warnf("Inbound PacketsReceived exceeds uint32 and will wrap: %d", pr)
+	}
+	inboundStats.PacketsReceived = uint32(pr) //nolint:gosec
+
+	pl := stats.InboundRTPStreamStats.PacketsLost
+	if pl > math.MaxInt32 || pl < math.MinInt32 {
+		r.log.Warnf("Inbound PacketsLost exceeds int32 range and will wrap: %d", pl)
+	}
+	inboundStats.PacketsLost = int32(pl) //nolint:gosec
+
+	inboundStats.Jitter = stats.InboundRTPStreamStats.Jitter
+	inboundStats.BytesReceived = stats.InboundRTPStreamStats.BytesReceived
+	inboundStats.HeaderBytesReceived = stats.InboundRTPStreamStats.HeaderBytesReceived
+	timestamp := stats.InboundRTPStreamStats.LastPacketReceivedTimestamp
+	inboundStats.LastPacketReceivedTimestamp = StatsTimestamp(
+		timestamp.UnixNano() / int64(time.Millisecond))
+	inboundStats.FIRCount = stats.InboundRTPStreamStats.FIRCount
+	inboundStats.PLICount = stats.InboundRTPStreamStats.PLICount
+	inboundStats.NACKCount = stats.InboundRTPStreamStats.NACKCount
+}
+
+func (r *RTPReceiver) collectAudioPlayoutStats(
+	collector *statsReportCollector,
+	nowTime time.Time,
+	remoteTrack *TrackRemote,
+) {
+	playoutStats := remoteTrack.pullAudioPlayoutStats(nowTime)
+	for _, stats := range playoutStats {
+		collector.Collecting()
+		collector.Collect(stats.ID, stats)
+	}
 }
 
 func (r *RTPReceiver) streamsForTrack(t *TrackRemote) *trackStreams {
@@ -407,12 +540,18 @@ func (r *RTPReceiver) streamsForTrack(t *TrackRemote) *trackStreams {
 func (r *RTPReceiver) readRTP(b []byte, reader *TrackRemote) (n int, a interceptor.Attributes, err error) {
 	select {
 	case <-r.received:
-	case <-r.closed:
+	case <-r.closedChan:
 		return 0, nil, io.EOF
 	}
 
+	r.mu.RLock()
+	var rtpInterceptor interceptor.RTPReader
 	if t := r.streamsForTrack(reader); t != nil {
-		return t.rtpInterceptor.Read(b, a)
+		rtpInterceptor = t.rtpInterceptor
+	}
+	r.mu.RUnlock()
+	if rtpInterceptor != nil {
+		return rtpInterceptor.Read(b, a)
 	}
 
 	return 0, nil, fmt.Errorf("%w: %d", errRTPReceiverWithSSRCTrackStreamNotFound, reader.SSRC())
@@ -426,11 +565,17 @@ func (r *RTPReceiver) receiveForRid(
 	streamInfo *interceptor.StreamInfo,
 	rtpReadStream *srtp.ReadStreamSRTP,
 	rtpInterceptor interceptor.RTPReader,
+	startImmediately bool,
 	rtcpReadStream *srtp.ReadStreamSRTCP,
 	rtcpInterceptor interceptor.RTCPReader,
+	peekedPackets []*peekedPacket,
 ) (*TrackRemote, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.haveClosed() {
+		return nil, io.EOF
+	}
 
 	for i := range r.tracks {
 		if r.tracks[i].track.RID() == rid {
@@ -439,6 +584,7 @@ func (r *RTPReceiver) receiveForRid(
 			r.tracks[i].track.codec = params.Codecs[0]
 			r.tracks[i].track.params = params
 			r.tracks[i].track.ssrc = SSRC(streamInfo.SSRC)
+			r.tracks[i].track.peekedPackets = peekedPackets
 			r.tracks[i].track.mu.Unlock()
 
 			r.tracks[i].streamInfo = streamInfo
@@ -446,6 +592,8 @@ func (r *RTPReceiver) receiveForRid(
 			r.tracks[i].rtpInterceptor = rtpInterceptor
 			r.tracks[i].rtcpReadStream = rtcpReadStream
 			r.tracks[i].rtcpInterceptor = rtcpInterceptor
+			r.tracks[i].startRepairReaderImmediately = r.tracks[i].startRepairReaderImmediately || startImmediately
+			r.maybeStartRepairStreamReader(&r.tracks[i])
 
 			return r.tracks[i].track, nil
 		}
@@ -454,18 +602,47 @@ func (r *RTPReceiver) receiveForRid(
 	return nil, fmt.Errorf("%w: %s", errRTPReceiverForRIDTrackStreamNotFound, rid)
 }
 
-// receiveForRtx starts a routine that processes the repair stream.
-//
-//nolint:cyclop
+// receiveForRtx configures the repair stream and starts its reader when needed.
 func (r *RTPReceiver) receiveForRtx(
 	ssrc SSRC,
 	rsid string,
 	streamInfo *interceptor.StreamInfo,
 	rtpReadStream *srtp.ReadStreamSRTP,
 	rtpInterceptor interceptor.RTPReader,
+	startImmediately bool,
 	rtcpReadStream *srtp.ReadStreamSRTCP,
 	rtcpInterceptor interceptor.RTCPReader,
 ) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.receiveForRtxInternal(
+		ssrc,
+		rsid,
+		streamInfo,
+		rtpReadStream,
+		rtpInterceptor,
+		startImmediately,
+		rtcpReadStream,
+		rtcpInterceptor,
+	)
+}
+
+//nolint:cyclop
+func (r *RTPReceiver) receiveForRtxInternal(
+	ssrc SSRC,
+	rsid string,
+	streamInfo *interceptor.StreamInfo,
+	rtpReadStream *srtp.ReadStreamSRTP,
+	rtpInterceptor interceptor.RTPReader,
+	startImmediately bool,
+	rtcpReadStream *srtp.ReadStreamSRTCP,
+	rtcpInterceptor interceptor.RTCPReader,
+) error {
+	if r.haveClosed() {
+		return io.EOF
+	}
+
 	var track *trackStreams
 	if ssrc != 0 && len(r.tracks) == 1 {
 		track = &r.tracks[0]
@@ -492,15 +669,43 @@ func (r *RTPReceiver) receiveForRtx(
 	track.repairRtcpReadStream = rtcpReadStream
 	track.repairRtcpInterceptor = rtcpInterceptor
 	track.repairStreamChannel = make(chan rtxPacketWithAttributes, 50)
+	track.repairReaderStarted = false
+	track.startRepairReaderImmediately = track.startRepairReaderImmediately || startImmediately
+	r.maybeStartRepairStreamReader(track)
 
+	return nil
+}
+
+// maybeStartRepairStreamReader starts repair processing when needed. The caller must hold r.mu.
+func (r *RTPReceiver) maybeStartRepairStreamReader(track *trackStreams) { //nolint:cyclop
+	if track.repairReaderStarted || track.repairInterceptor == nil {
+		return
+	}
+	if !track.startRepairReaderImmediately && !track.track.repairReadRequested.Load() {
+		return
+	}
+	track.repairReaderStarted = true
+
+	repairInterceptor := track.repairInterceptor
+	repairStreamChannel := track.repairStreamChannel
+	remoteTrack := track.track
 	go func() {
 		for {
 			b := r.rtxPool.Get().([]byte) // nolint:forcetypeassert
-			i, attributes, err := track.repairInterceptor.Read(b, nil)
+			i, attributes, err := repairInterceptor.Read(b, nil)
 			if err != nil {
 				r.rtxPool.Put(b) // nolint:staticcheck
 
 				return
+			}
+
+			if i == 0 {
+				// Zero-length read: there is nothing to parse, and reading
+				// b[0]/b[i-1] below could either parse stale pool contents
+				// or panic (b[-1]). Skip the packet.
+				r.rtxPool.Put(b) // nolint:staticcheck
+
+				continue
 			}
 
 			// RTX packets have a different payload format. Move the OSN in the payload to the RTP header and rewrite the
@@ -509,16 +714,26 @@ func (r *RTPReceiver) receiveForRtx(
 			hasExtension := b[0]&0b10000 > 0
 			hasPadding := b[0]&0b100000 > 0
 			csrcCount := b[0] & 0b1111
-			headerLength := uint16(12 + (4 * csrcCount))
+			// headerLength is kept as an int to avoid uint16 wraparound when
+			// a malformed extension length field is large.
+			headerLength := 12 + (4 * int(csrcCount))
 			paddingLength := 0
+			if hasExtension && i < headerLength+4 {
+				// The packet is truncated before the extension header:
+				// the extension length field would be read from bytes
+				// beyond the packet.
+				r.rtxPool.Put(b) // nolint:staticcheck
+
+				continue
+			}
 			if hasExtension {
-				headerLength += 4 * (1 + binary.BigEndian.Uint16(b[headerLength+2:headerLength+4]))
+				headerLength += 4 * (1 + int(binary.BigEndian.Uint16(b[headerLength+2:headerLength+4])))
 			}
 			if hasPadding {
 				paddingLength = int(b[i-1])
 			}
 
-			if i-int(headerLength)-paddingLength < 2 {
+			if i-headerLength-paddingLength < 2 {
 				// BWE probe packet, ignore
 				r.rtxPool.Put(b) // nolint:staticcheck
 
@@ -532,25 +747,23 @@ func (r *RTPReceiver) receiveForRtx(
 			attributes.Set(AttributeRtxSequenceNumber, binary.BigEndian.Uint16(b[2:4]))
 			attributes.Set(AttributeRtxSsrc, binary.BigEndian.Uint32(b[8:12]))
 
-			b[1] = (b[1] & 0x80) | uint8(track.track.PayloadType())
+			b[1] = (b[1] & 0x80) | uint8(remoteTrack.PayloadType())
 			b[2] = b[headerLength]
 			b[3] = b[headerLength+1]
-			binary.BigEndian.PutUint32(b[8:12], uint32(track.track.SSRC()))
+			binary.BigEndian.PutUint32(b[8:12], uint32(remoteTrack.SSRC()))
 			copy(b[headerLength:i-2], b[headerLength+2:i])
 
 			select {
-			case <-r.closed:
+			case <-r.closedChan:
 				r.rtxPool.Put(b) // nolint:staticcheck
 
 				return
-			case track.repairStreamChannel <- rtxPacketWithAttributes{pkt: b[:i-2], attributes: attributes, pool: &r.rtxPool}:
+			case repairStreamChannel <- rtxPacketWithAttributes{pkt: b[:i-2], attributes: attributes, pool: &r.rtxPool}:
 			default:
 				// skip the RTX packet if the repair stream channel is full, could be blocked in the application's read loop
 			}
 		}
 	}()
-
-	return nil
 }
 
 // SetReadDeadline sets the max amount of time the RTCP stream will block before returning. 0 is forever.
@@ -589,9 +802,21 @@ func (r *RTPReceiver) setRTPReadDeadline(deadline time.Time, reader *TrackRemote
 	return fmt.Errorf("%w: %d", errRTPReceiverWithSSRCTrackStreamNotFound, reader.SSRC())
 }
 
+func (r *RTPReceiver) requestRepairStreamReader(reader *TrackRemote) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.haveClosed() {
+		return
+	}
+	if track := r.streamsForTrack(reader); track != nil {
+		r.maybeStartRepairStreamReader(track)
+	}
+}
+
 // readRTX returns an RTX packet if one is available on the RTX track, otherwise returns nil.
 func (r *RTPReceiver) readRTX(reader *TrackRemote) *rtxPacketWithAttributes {
-	if !reader.HasRTX() {
+	if !reader.HasRTX() || r.haveClosed() {
 		return nil
 	}
 
@@ -601,12 +826,17 @@ func (r *RTPReceiver) readRTX(reader *TrackRemote) *rtxPacketWithAttributes {
 		return nil
 	}
 
+	r.mu.RLock()
+	var ch chan rtxPacketWithAttributes
 	if t := r.streamsForTrack(reader); t != nil {
-		select {
-		case rtxPacketReceived := <-t.repairStreamChannel:
-			return &rtxPacketReceived
-		default:
-		}
+		ch = t.repairStreamChannel
+	}
+	r.mu.RUnlock()
+
+	select {
+	case rtxPacketReceived := <-ch:
+		return &rtxPacketReceived
+	default:
 	}
 
 	return nil

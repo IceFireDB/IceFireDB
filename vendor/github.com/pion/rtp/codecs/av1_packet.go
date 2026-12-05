@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package codecs
@@ -29,7 +29,7 @@ type AV1Payloader struct{}
 // 5.3. https://aomediacodec.github.io/av1-spec/av1-spec.pdf#page=39
 // Returns AV1 RTP packets https://aomediacodec.github.io/av1-rtp-spec/
 // The payload is fragmented into multiple packets, each packet is a valid AV1 RTP payload.
-// nolint:cyclop
+// nolint:cyclop,gocognit
 func (p *AV1Payloader) Payload(mtu uint16, payload []byte) (payloads [][]byte) {
 	// 2 is the minimum MTU for AV1 (aggregate header + 1 byte)
 	if mtu <= 1 || len(payload) == 0 {
@@ -72,6 +72,17 @@ func (p *AV1Payloader) Payload(mtu uint16, payload []byte) (payloads [][]byte) {
 			obuSize = len(payload) - offset
 		}
 
+		if obuSize > len(payload)-offset {
+			break
+		}
+
+		// padding carries no media and causes chromium to stall.
+		if obuHeader.Type == obu.OBUPadding {
+			offset += obuSize
+
+			continue
+		}
+
 		// Each RTP packet MUST NOT contain OBUs that belong to different temporal units.
 		// If a sequence header OBU is present in an RTP packet, then it SHOULD be the first OBU in the packet.
 		// https://aomediacodec.github.io/av1-rtp-spec/#5-packetization-rules
@@ -85,10 +96,6 @@ func (p *AV1Payloader) Payload(mtu uint16, payload []byte) (payloads [][]byte) {
 
 		if obuHeader.ExtensionHeader != nil {
 			currentPacketOBUHeader = obuHeader.ExtensionHeader
-		}
-
-		if obuSize > len(payload)-offset {
-			break
 		}
 
 		if len(currentOBUPayload) > 0 {
@@ -176,10 +183,7 @@ func (p *AV1Payloader) appendOBUPayload(
 
 	remaining := len(obuPayload)
 	// How much to write to the current packet.
-	toWrite := remaining
-	if toWrite >= freeSpace {
-		toWrite = freeSpace
-	}
+	toWrite := min(remaining, freeSpace)
 
 	// W: two bit field that describes the number of OBU elements in the packet.
 	// This field MUST be set equal to 0 or equal to the number of OBU elements contained in the packet.
@@ -227,10 +231,9 @@ func (p *AV1Payloader) appendOBUPayload(
 			payloads[currentPayload][0] |= av1ZMask
 		}
 
-		toWrite = remaining
-		if toWrite >= mtu-1 { // MTU - aggregation header
-			toWrite = mtu - 1
-		}
+		toWrite = min(remaining,
+			// MTU - aggregation header
+			mtu-1)
 
 		// Last OBU in the current packet, Or this whole packet is a fragment.
 		if isLast || remaining >= mtu-1 {
@@ -252,14 +255,14 @@ func (p *AV1Payloader) appendOBUPayload(
 
 // Measure the maximum write size for a payload with leb128 encoding added.
 func (p *AV1Payloader) computeWriteSize(wantToWrite, canWrite int) int {
-	leb128Size, isAtEge := p.leb128Size(wantToWrite)
+	leb128Size, isAtEdge := p.leb128Size(wantToWrite)
 	if canWrite >= wantToWrite+leb128Size {
 		return wantToWrite
 	}
 
 	// Handle edge case where subtracting one from the leb128 size
 	// results in a smaller leb128 size that can fit in the remaining space.
-	if isAtEge && canWrite >= wantToWrite+leb128Size-1 {
+	if isAtEdge && canWrite >= wantToWrite+leb128Size-1 {
 		return wantToWrite - 1
 	}
 
@@ -289,6 +292,7 @@ func (p *AV1Payloader) leb128Size(leb128 int) (size int, isAtEge bool) {
 * +-+-+-+-+-+-+-+-+
 **/
 // https://aomediacodec.github.io/av1-rtp-spec/#44-av1-aggregation-header
+//
 // Deprecated: Use AV1Depacketizer instead.
 type AV1Packet struct {
 	// Z: MUST be set to 1 if the first OBU element is an

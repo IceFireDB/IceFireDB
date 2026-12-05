@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package srtp
@@ -13,6 +13,8 @@ var (
 	ErrFailedToVerifyAuthTag = errors.New("failed to verify auth tag")
 	// ErrMKINotFound is returned when decryption fails due to unknown MKI value in packet.
 	ErrMKINotFound = errors.New("MKI not found")
+	// ErrContextOptionNotUpdatable indicates an option cannot be updated after construction.
+	ErrContextOptionNotUpdatable = errors.New("option can only be set during context construction")
 
 	errDuplicated                    = errors.New("duplicated packet")
 	errShortSrtpMasterKey            = errors.New("SRTP master key is not long enough")
@@ -41,6 +43,11 @@ var (
 
 	errZeroRocTransmitRate = errors.New("ROC transmit rate is zero")
 	errUnsupportedRccMode  = errors.New("unsupported RCC mode")
+
+	errUnsupportedHeaderExtension   = errors.New("unsupported header extension")
+	errHeaderLengthMismatch         = errors.New("header length mismatch")
+	errUnencryptedHeaderExtAndCSRCs = errors.New("unencrypted header extensions and CSRCs are not allowed")
+	errCryptexDisabled              = errors.New("cryptex is disabled")
 )
 
 type duplicatedError struct {
