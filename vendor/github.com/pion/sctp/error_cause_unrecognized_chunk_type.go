@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package sctp
@@ -17,8 +17,7 @@ func (e *errorCauseUnrecognizedChunkType) marshal() ([]byte, error) {
 }
 
 func (e *errorCauseUnrecognizedChunkType) unmarshal(raw []byte) error {
-	err := e.errorCauseHeader.unmarshal(raw)
-	if err != nil {
+	if err := e.errorCauseHeader.unmarshal(raw); err != nil {
 		return err
 	}
 

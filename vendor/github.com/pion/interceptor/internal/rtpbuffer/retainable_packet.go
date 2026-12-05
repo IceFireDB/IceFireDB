@@ -1,10 +1,12 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package rtpbuffer
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/pion/rtp"
 )
@@ -21,6 +23,30 @@ type RetainablePacket struct {
 	payload []byte
 
 	sequenceNumber uint16
+	lastResend     time.Time
+	pending        bool
+}
+
+// BeginResend reserves a packet unless it is pending or was recently resent.
+func (p *RetainablePacket) BeginResend(now time.Time, interval time.Duration) bool {
+	p.countMu.Lock()
+	defer p.countMu.Unlock()
+	if p.pending || (!p.lastResend.IsZero() && now.Sub(p.lastResend) < interval) {
+		return false
+	}
+	p.pending = true
+
+	return true
+}
+
+// EndResend clears pending and records successful retransmissions.
+func (p *RetainablePacket) EndResend(now time.Time, sent bool) {
+	p.countMu.Lock()
+	defer p.countMu.Unlock()
+	p.pending = false
+	if sent {
+		p.lastResend = now
+	}
 }
 
 // Header returns the RTP Header of the RetainablePacket.
@@ -58,5 +84,40 @@ func (p *RetainablePacket) Release() {
 		p.header = nil
 		p.buffer = nil
 		p.payload = nil
+	}
+}
+
+// ResendKey identifies retransmission completion in interceptor attributes.
+type ResendKey struct{}
+
+// Resend tracks a retransmission through asynchronous writers.
+type Resend struct {
+	owners   atomic.Int32
+	canceled atomic.Bool
+	finish   func(bool)
+}
+
+// NewResend creates a resend with one owner and a completion callback.
+func NewResend(complete func(bool)) *Resend {
+	resend := &Resend{finish: complete}
+	resend.owners.Store(1)
+
+	return resend
+}
+
+// Retain adds an owner before passing the resend to another writer.
+func (r *Resend) Retain() {
+	if r != nil {
+		r.owners.Add(1)
+	}
+}
+
+// Release completes the resend when its last owner finishes.
+func (r *Resend) Release(sent bool) {
+	if r != nil && !sent {
+		r.canceled.Store(true)
+	}
+	if r != nil && r.owners.Add(-1) == 0 {
+		r.finish(!r.canceled.Load())
 	}
 }

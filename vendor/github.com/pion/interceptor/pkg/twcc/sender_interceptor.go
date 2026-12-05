@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package twcc
@@ -24,11 +24,13 @@ var errClosed = errors.New("interceptor is closed")
 // NewInterceptor constructs a new SenderInterceptor.
 func (s *SenderInterceptorFactory) NewInterceptor(_ string) (interceptor.Interceptor, error) {
 	senderInterceptor := &SenderInterceptor{
-		log:        logging.NewDefaultLoggerFactory().NewLogger("twcc_sender_interceptor"),
 		packetChan: make(chan packet),
 		close:      make(chan struct{}),
 		interval:   100 * time.Millisecond,
-		startTime:  time.Now(),
+		now:        time.Now,
+		newTicker: func(d time.Duration) Ticker {
+			return &timeTicker{time.NewTicker(d)}
+		},
 	}
 
 	for _, opt := range s.opts {
@@ -36,6 +38,15 @@ func (s *SenderInterceptorFactory) NewInterceptor(_ string) (interceptor.Interce
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	senderInterceptor.startTime = senderInterceptor.now()
+
+	if senderInterceptor.loggerFactory == nil {
+		senderInterceptor.loggerFactory = logging.NewDefaultLoggerFactory()
+	}
+	if senderInterceptor.log == nil {
+		senderInterceptor.log = senderInterceptor.loggerFactory.NewLogger("twcc_sender_interceptor")
 	}
 
 	return senderInterceptor, nil
@@ -51,7 +62,8 @@ func NewSenderInterceptor(opts ...Option) (*SenderInterceptorFactory, error) {
 type SenderInterceptor struct {
 	interceptor.NoOp
 
-	log logging.LeveledLogger
+	log           logging.LeveledLogger
+	loggerFactory logging.LoggerFactory
 
 	m     sync.Mutex
 	wg    sync.WaitGroup
@@ -59,6 +71,8 @@ type SenderInterceptor struct {
 
 	interval  time.Duration
 	startTime time.Time
+	now       func() time.Time
+	newTicker TickerFactory
 
 	recorder   *Recorder
 	packetChan chan packet
@@ -72,6 +86,33 @@ type Option func(*SenderInterceptor) error
 func SendInterval(interval time.Duration) Option {
 	return func(s *SenderInterceptor) error {
 		s.interval = interval
+
+		return nil
+	}
+}
+
+// WithLoggerFactory sets the logger factory for the interceptor.
+func WithLoggerFactory(loggerFactory logging.LoggerFactory) Option {
+	return func(s *SenderInterceptor) error {
+		s.loggerFactory = loggerFactory
+
+		return nil
+	}
+}
+
+// SendNow sets an alternative for the time.Now function.
+func SendNow(f func() time.Time) Option {
+	return func(s *SenderInterceptor) error {
+		s.now = f
+
+		return nil
+	}
+}
+
+// SendTicker sets an alternative for the time.NewTicker function.
+func SendTicker(f TickerFactory) Option {
+	return func(s *SenderInterceptor) error {
+		s.newTicker = f
 
 		return nil
 	}
@@ -147,7 +188,7 @@ func (s *SenderInterceptor) BindRemoteStream(
 				p := packet{
 					hdr:            header,
 					sequenceNumber: tccExt.TransportSequence,
-					arrivalTime:    time.Since(s.startTime).Microseconds(),
+					arrivalTime:    s.now().Sub(s.startTime).Microseconds(),
 					ssrc:           info.SSRC,
 				}
 				select {
@@ -194,7 +235,7 @@ func (s *SenderInterceptor) loop(writer interceptor.RTCPWriter) {
 		s.recorder.Record(p.ssrc, p.sequenceNumber, p.arrivalTime)
 	}
 
-	ticker := time.NewTicker(s.interval)
+	ticker := s.newTicker(s.interval)
 	for {
 		select {
 		case <-s.close:
@@ -204,7 +245,7 @@ func (s *SenderInterceptor) loop(writer interceptor.RTCPWriter) {
 		case p := <-s.packetChan:
 			s.recorder.Record(p.ssrc, p.sequenceNumber, p.arrivalTime)
 
-		case <-ticker.C:
+		case <-ticker.Ch():
 			// build and send twcc
 			pkts := s.recorder.BuildFeedbackPacket()
 			if len(pkts) == 0 {

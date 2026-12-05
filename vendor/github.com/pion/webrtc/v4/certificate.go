@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package webrtc
@@ -69,30 +69,25 @@ func NewCertificate(key crypto.PrivateKey, tpl x509.Certificate) (*Certificate, 
 // Equals determines if two certificates are identical by comparing both the
 // secretKeys and x509Certificates.
 func (c Certificate) Equals(cert Certificate) bool {
-	switch cSK := c.privateKey.(type) {
-	case *rsa.PrivateKey:
-		if oSK, ok := cert.privateKey.(*rsa.PrivateKey); ok {
-			if cSK.N.Cmp(oSK.N) != 0 {
-				return false
-			}
-
-			return c.x509Cert.Equal(cert.x509Cert)
-		}
-
-		return false
-	case *ecdsa.PrivateKey:
-		if oSK, ok := cert.privateKey.(*ecdsa.PrivateKey); ok {
-			if cSK.X.Cmp(oSK.X) != 0 || cSK.Y.Cmp(oSK.Y) != 0 {
-				return false
-			}
-
-			return c.x509Cert.Equal(cert.x509Cert)
-		}
-
-		return false
-	default:
+	if c.x509Cert == nil || cert.x509Cert == nil {
 		return false
 	}
+
+	cSigner, ok := c.privateKey.(crypto.Signer)
+	if !ok {
+		return false
+	}
+	oSigner, ok := cert.privateKey.(crypto.Signer)
+	if !ok {
+		return false
+	}
+
+	cPub, ok := cSigner.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !cPub.Equal(oSigner.Public()) {
+		return false
+	}
+
+	return c.x509Cert.Equal(cert.x509Cert)
 }
 
 // Expires returns the timestamp after which this certificate is no longer valid.
@@ -244,10 +239,7 @@ func CertificateFromPEM(pems string) (*Certificate, error) { //nolint: cyclop
 func (c Certificate) PEM() (string, error) {
 	// First write the X509 certificate
 	var builder strings.Builder
-	xcertBytes := make(
-		[]byte, base64.StdEncoding.EncodedLen(len(c.x509Cert.Raw)))
-	base64.StdEncoding.Encode(xcertBytes, c.x509Cert.Raw)
-	err := pem.Encode(&builder, &pem.Block{Type: "CERTIFICATE", Bytes: xcertBytes})
+	err := pem.Encode(&builder, &pem.Block{Type: "CERTIFICATE", Bytes: c.x509Cert.Raw})
 	if err != nil {
 		return "", fmt.Errorf("failed to pem encode the X certificate: %w", err)
 	}

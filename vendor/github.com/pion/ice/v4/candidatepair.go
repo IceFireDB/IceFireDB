@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package ice
@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/stun/v3"
+	"github.com/pion/stun/v4"
 )
 
 func newCandidatePair(local, remote Candidate, controlling bool) *CandidatePair {
@@ -22,29 +22,41 @@ func newCandidatePair(local, remote Candidate, controlling bool) *CandidatePair 
 
 // CandidatePair is a combination of a local and remote candidate.
 type CandidatePair struct {
+	id                       uint64
 	iceRoleControlling       bool
 	Remote                   Candidate
 	Local                    Candidate
+	priorityOverride         uint64
+	hasPriorityOverride      bool
 	bindingRequestCount      uint16
 	state                    CandidatePairState
 	nominated                bool
 	nominateOnBindingSuccess bool
+	// reachable is set when the pair answered an unpadded check, see WithPaddedCheckSize.
+	reachable bool
 
 	// stats
 	currentRoundTripTime int64 // in ns
 	totalRoundTripTime   int64 // in ns
+
+	packetsSent          uint32
+	packetsReceived      uint32
+	bytesSent            uint64
+	bytesReceived        uint64
+	lastPacketSentAt     atomic.Int64 // monotonic nanos since timeRef, see getMonoNanos
+	lastPacketReceivedAt atomic.Int64 // monotonic nanos since timeRef, see getMonoNanos
 
 	requestsReceived  uint64
 	requestsSent      uint64
 	responsesReceived uint64
 	responsesSent     uint64
 
-	firstRequestSentAt     atomic.Value // time.Time
-	lastRequestSentAt      atomic.Value // time.Time
-	firstReponseReceivedAt atomic.Value // time.Time
-	lastResponseReceivedAt atomic.Value // time.Time
-	firstRequestReceivedAt atomic.Value // time.Time
-	lastRequestReceivedAt  atomic.Value // time.Time
+	firstRequestSentAt      atomic.Value // time.Time
+	lastRequestSentAt       atomic.Value // time.Time
+	firstResponseReceivedAt atomic.Value // time.Time
+	lastResponseReceivedAt  atomic.Value // time.Time
+	firstRequestReceivedAt  atomic.Value // time.Time
+	lastRequestReceivedAt   atomic.Value // time.Time
 }
 
 func (p *CandidatePair) String() string {
@@ -76,12 +88,21 @@ func (p *CandidatePair) equal(other *CandidatePair) bool {
 	return p.Local.Equal(other.Local) && p.Remote.Equal(other.Remote)
 }
 
+func (p *CandidatePair) setPriorityOverride(prio uint64) {
+	p.priorityOverride = prio
+	p.hasPriorityOverride = true
+}
+
 // RFC 5245 - 5.7.2.  Computing Pair Priority and Ordering Pairs
 // Let G be the priority for the candidate provided by the controlling
 // agent.  Let D be the priority for the candidate provided by the
 // controlled agent.
 // pair priority = 2^32*MIN(G,D) + 2*MAX(G,D) + (G>D?1:0).
 func (p *CandidatePair) priority() uint64 {
+	if p.hasPriorityOverride {
+		return p.priorityOverride
+	}
+
 	var g, d uint32 //nolint:varnamelen // clearer to use g and d here
 	if p.iceRoleControlling {
 		g = p.Local.Priority()
@@ -91,22 +112,6 @@ func (p *CandidatePair) priority() uint64 {
 		d = p.Local.Priority()
 	}
 
-	// Just implement these here rather
-	// than fooling around with the math package
-	localMin := func(x, y uint32) uint64 {
-		if x < y {
-			return uint64(x)
-		}
-
-		return uint64(y)
-	}
-	localMax := func(x, y uint32) uint64 {
-		if x > y {
-			return uint64(x)
-		}
-
-		return uint64(y)
-	}
 	cmp := func(x, y uint32) uint64 {
 		if x > y {
 			return uint64(1)
@@ -117,7 +122,7 @@ func (p *CandidatePair) priority() uint64 {
 
 	// 1<<32 overflows uint32; and if both g && d are
 	// maxUint32, this result would overflow uint64
-	return (1<<32-1)*localMin(g, d) + 2*localMax(g, d) + cmp(g, d)
+	return (1<<32-1)*uint64(min(g, d)) + 2*uint64(max(g, d)) + cmp(g, d)
 }
 
 func (p *CandidatePair) Write(b []byte) (int, error) {
@@ -140,7 +145,7 @@ func (p *CandidatePair) UpdateRoundTripTime(rtt time.Duration) {
 	atomic.AddUint64(&p.responsesReceived, 1)
 
 	now := time.Now()
-	p.firstReponseReceivedAt.CompareAndSwap(nil, now)
+	p.firstResponseReceivedAt.CompareAndSwap(nil, now)
 	p.lastResponseReceivedAt.Store(now)
 }
 
@@ -180,6 +185,66 @@ func (p *CandidatePair) ResponsesSent() uint64 {
 	return atomic.LoadUint64(&p.responsesSent)
 }
 
+// PacketsSent returns total application (non-STUN) packets sent on this pair.
+func (p *CandidatePair) PacketsSent() uint32 {
+	return atomic.LoadUint32(&p.packetsSent)
+}
+
+// PacketsReceived returns total application (non-STUN) packets received on this pair.
+func (p *CandidatePair) PacketsReceived() uint32 {
+	return atomic.LoadUint32(&p.packetsReceived)
+}
+
+// BytesSent returns total application bytes sent on this pair.
+func (p *CandidatePair) BytesSent() uint64 {
+	return atomic.LoadUint64(&p.bytesSent)
+}
+
+// BytesReceived returns total application bytes received on this pair.
+func (p *CandidatePair) BytesReceived() uint64 {
+	return atomic.LoadUint64(&p.bytesReceived)
+}
+
+// LastPacketSentAt returns the timestamp of the last application packet sent.
+func (p *CandidatePair) LastPacketSentAt() time.Time {
+	if nanos := p.lastPacketSentAt.Load(); nanos != 0 {
+		return getMonoTime(nanos)
+	}
+
+	return time.Time{}
+}
+
+// LastPacketReceivedAt returns the timestamp of the last application packet received.
+func (p *CandidatePair) LastPacketReceivedAt() time.Time {
+	if nanos := p.lastPacketReceivedAt.Load(); nanos != 0 {
+		return getMonoTime(nanos)
+	}
+
+	return time.Time{}
+}
+
+// UpdatePacketSent increments packet/byte counters and updates timestamp for a sent application packet.
+func (p *CandidatePair) UpdatePacketSent(n int) {
+	if n <= 0 {
+		return
+	}
+
+	atomic.AddUint32(&p.packetsSent, 1)
+	atomic.AddUint64(&p.bytesSent, uint64(n)) // #nosec G115 -- n > 0 validated above
+	p.lastPacketSentAt.Store(getMonoNanos(time.Now()))
+}
+
+// UpdatePacketReceived increments packet/byte counters and updates timestamp for a received application packet.
+func (p *CandidatePair) UpdatePacketReceived(n int) {
+	if n <= 0 {
+		return
+	}
+
+	atomic.AddUint32(&p.packetsReceived, 1)
+	atomic.AddUint64(&p.bytesReceived, uint64(n)) // #nosec G115 -- n > 0 validated above
+	p.lastPacketReceivedAt.Store(getMonoNanos(time.Now()))
+}
+
 // FirstRequestSentAt returns the timestamp of the first connectivity check sent.
 func (p *CandidatePair) FirstRequestSentAt() time.Time {
 	if v, ok := p.firstRequestSentAt.Load().(time.Time); ok {
@@ -198,9 +263,15 @@ func (p *CandidatePair) LastRequestSentAt() time.Time {
 	return time.Time{}
 }
 
+// Deprecated: use FirstResponseReceivedAt
 // FirstReponseReceivedAt returns the timestamp of the first connectivity response received.
 func (p *CandidatePair) FirstReponseReceivedAt() time.Time {
-	if v, ok := p.firstReponseReceivedAt.Load().(time.Time); ok {
+	return p.FirstResponseReceivedAt()
+}
+
+// FirstResponseReceivedAt returns the timestamp of the first connectivity response received.
+func (p *CandidatePair) FirstResponseReceivedAt() time.Time {
+	if v, ok := p.firstResponseReceivedAt.Load().(time.Time); ok {
 		return v
 	}
 
@@ -253,4 +324,9 @@ func (p *CandidatePair) UpdateRequestReceived() {
 	now := time.Now()
 	p.firstRequestReceivedAt.CompareAndSwap(nil, now)
 	p.lastRequestReceivedAt.Store(now)
+}
+
+// ID returns the unique identifier for this candidate pair.
+func (p *CandidatePair) ID() uint64 {
+	return p.id
 }

@@ -34,6 +34,7 @@ Kubo was the first [IPFS](https://docs.ipfs.tech/concepts/what-is-ipfs/) impleme
 - [HTTP Gateway](https://specs.ipfs.tech/http-gateways/) for trusted and [trustless](https://docs.ipfs.tech/reference/http/gateway/#trustless-verifiable-retrieval) content retrieval
 - [HTTP RPC API](https://docs.ipfs.tech/reference/kubo/rpc/) to control the daemon
 - [HTTP Routing V1](https://specs.ipfs.tech/routing/http-routing-v1/) client and server for [delegated routing](./docs/delegated-routing.md)
+- [FUSE mounts](./docs/fuse.md) for mounting `/ipfs`, `/ipns`, and `/mfs` as local filesystems (experimental)
 - [Content blocking](./docs/content-blocking.md) for public node operators
 
 **Other IPFS implementations:** [Helia](https://github.com/ipfs/helia) (JavaScript), [more...](https://docs.ipfs.tech/concepts/ipfs-implementations/)
@@ -76,6 +77,8 @@ Kubo runs on most Linux, macOS, and Windows systems. For optimal performance, we
 
 > [!CAUTION]
 > Systems with less than the recommended memory may experience instability, frequent OOM errors or restarts, and missing data announcement (reprovider window), which can make data fully or partially inaccessible to other peers. Running Kubo on underprovisioned hardware is at your own risk.
+
+For running Kubo on constrained hardware such as a Raspberry Pi, see [Kubo on low-memory devices](docs/production/low-memory.md).
 
 ### Official Prebuilt Binaries
 
@@ -178,6 +181,7 @@ Kubo is available in community-maintained packages across many operating systems
 | [HTTP RPC clients](docs/http-rpc-clients.md) | Client libraries for Go, JS |
 | [Delegated routing](docs/delegated-routing.md) | Multi-router and HTTP routing |
 | [Metrics & monitoring](docs/metrics.md) | Prometheus metrics |
+| [FUSE mounts](docs/fuse.md) | Mount `/ipfs`, `/ipns`, `/mfs` as local filesystems |
 | [Content blocking](docs/content-blocking.md) | Denylist for public nodes |
 | [Customizing](docs/customizing.md) | Unsure if use Plugins, Boxo, or fork? |
 | [Debug guide](docs/debug-guide.md) | CPU profiles, memory analysis, tracing |
@@ -186,7 +190,7 @@ Kubo is available in community-maintained packages across many operating systems
 
 ## Development
 
-See the [Developer Guide](docs/developer-guide.md) for build instructions, testing, and contribution workflow.
+See the [Developer Guide](docs/developer-guide.md) for build instructions, testing, and contribution workflow. AI coding agents should follow [AGENTS.md](AGENTS.md).
 
 ## Getting Help
 
@@ -209,12 +213,12 @@ This repository follows the IPFS [Code of Conduct](https://github.com/ipfs/commu
 
 ## Maintainer Info
 
-<a href="https://ipshipyard.com/"><img align="right" src="https://github.com/user-attachments/assets/39ed3504-bb71-47f6-9bf8-cb9a1698f272" /></a>
-
-> [!NOTE]
-> Kubo is maintained by the [Shipyard](https://ipshipyard.com/) team.
+> [!IMPORTANT]
+> There is no dedicated maintainer at the moment.
 >
-> [Release Process](https://ipshipyard.notion.site/Kubo-Release-Process-6dba4f5755c9458ab5685eeb28173778)
+> After Protocol Labs nucleation, the [Shipyard](https://ipshipyard.com/) team maintained this project in 2024, 2025 and 2026. Shipyard's IPFS maintenance work [ended on September 30, 2026](https://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/).
+>
+> Bring support and transition questions to the [community forum](https://discuss.ipfs.tech/).
 
 ## License
 
