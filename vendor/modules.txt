@@ -1038,7 +1038,7 @@ github.com/minio/sha256-simd
 # github.com/mitchellh/go-homedir v1.1.0
 ## explicit
 github.com/mitchellh/go-homedir
-# github.com/mr-tron/base58 v1.3.0
+# github.com/mr-tron/base58 v1.3.1
 ## explicit; go 1.11
 github.com/mr-tron/base58
 github.com/mr-tron/base58/base58
