@@ -36,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while the cursor still advances, so loop until the cursor reports the end.
 
 ### Fixed
+- **Durability (issue #1082)**: the Raft storage directory entries are now fsync'd before the node can
+  acknowledge its first write. `store`, `snapshots` and `main.db` are created below the node directory
+  with a single `MkdirAll` and their parent directories were never synced, so a power loss could drop
+  them even though the files' contents had been fsync'd — the node then restarted on an apparently
+  empty directory, logged `initial configuration: index=0 servers=[]` and bootstrapped a brand-new
+  cluster, losing every acknowledged write. The barrier runs at the `StateChange`/`Shutdown` call that
+  uhaha makes right after `raft.NewRaft` (stores open, cluster not bootstrapped) and is skipped in
+  `--nosync` mode.
 - **RESP compatibility**: `HGET` returns an empty bulk string for an existing empty field on the local
   backends; `ZSCORE` returns a bulk string instead of an integer reply; `SPOP`/`SRANDMEMBER` answer a
   single member for their bare form; `SMOVE` answers `1` when the destination already held the member.

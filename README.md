@@ -257,6 +257,15 @@ appended it, so the cluster as a whole tolerates the loss of a minority of nodes
 even with `--nosync`. Crash-recovery and leader-failover behavior is verified by
 the integration tests (`make test-integration`).
 
+Before it can acknowledge its first write, a node with sync on also fsyncs the
+directory entries of its Raft storage layout (`store`, `snapshots` and `main.db`
+below the node directory, the intermediate directories, and the parent of `-d`).
+The libraries fsync their own files and sub-directories, but a directory entry
+that is never fsync'd can be dropped by a power loss even though the file
+contents were synced; the node then restarts on an apparently empty directory and
+bootstraps a brand-new cluster instead of reloading its Raft state (issue #1082).
+This startup barrier is skipped in `--nosync` mode.
+
 Recommendation: keep the default (sync on) for single-node or durability-
 sensitive deployments; consider `--nosync` only for multi-node clusters where the
 majority-commit guarantee and higher throughput outweigh per-node power-loss risk.
