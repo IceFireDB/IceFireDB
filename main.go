@@ -51,6 +51,7 @@ func main() {
 	conf.Flag.Custom = true
 	confInit(&conf)
 	conf.DataDirReady = func(dir string) {
+		raftDataDir.Store(dir)
 		cfg, l, d, err := openStorage(dir, storageBackend)
 		if err != nil {
 			log.Fatalf("failed to initialize storage backend %q: %v", storageBackend, err)
@@ -84,6 +85,9 @@ func main() {
 	conf.Restore = restore
 	conf.ConnOpened = connOpened
 	conf.ConnClosed = connClosed
+	// Make the raft storage directory entries durable before the first write
+	// can be acknowledged; see durability.go and issue #1082.
+	conf.StateChange = raftStateChange
 	//conf.CmdRewriteFunc = utils.RedisCmdRewrite
 
 	fmt.Printf("start with Storage Engine: %s\n", storageBackend)
