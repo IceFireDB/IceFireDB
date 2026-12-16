@@ -83,14 +83,39 @@ func (s handshakeState) String() string {
 }
 
 type handshakeFSM struct {
-	currentFlight      flightVal
-	flights            []*packet
-	retransmit         bool
-	retransmitInterval time.Duration
-	state              *State
-	cache              *handshakeCache
-	cfg                *handshakeConfig
-	closed             chan struct{}
+	currentFlight          flightVal
+	flights                []*packet
+	retransmit             bool
+	retransmitInterval     time.Duration
+	peerRetransmitAfter    time.Time
+	peerRetransmitInterval time.Duration
+	state                  *State
+	cache                  *handshakeCache
+	cfg                    *handshakeConfig
+	closed                 chan struct{}
+	readerStart            chan struct{} // Closed once the FSM first waits for input
+	received               recvHandshakeLease
+}
+
+// recvHandshakeLease pauses reads while the FSM generates and sends a flight.
+// It protects shared state. After the final flight it stays held until the
+// handshake is marked complete, which happens before finish releases it.
+type recvHandshakeLease struct {
+	done chan struct{}
+}
+
+func (l *recvHandshakeLease) retain(state recvHandshakeState) {
+	l.release()
+	l.done = state.done
+}
+
+func (l *recvHandshakeLease) release() {
+	if l.done == nil {
+		return
+	}
+
+	close(l.done)
+	l.done = nil
 }
 
 type handshakeConfig struct {
@@ -175,6 +200,8 @@ func newHandshakeFSM(
 	s *State, cache *handshakeCache, cfg *handshakeConfig,
 	initialFlight flightVal,
 ) *handshakeFSM {
+	readerStart := make(chan struct{})
+
 	return &handshakeFSM{
 		currentFlight:      initialFlight,
 		state:              s,
@@ -182,12 +209,16 @@ func newHandshakeFSM(
 		cfg:                cfg,
 		retransmitInterval: cfg.initialRetransmitInterval,
 		closed:             make(chan struct{}),
+		readerStart:        readerStart,
+		// Hold reads until the initial flight is sent.
+		received: recvHandshakeLease{done: readerStart},
 	}
 }
 
 func (s *handshakeFSM) Run(ctx context.Context, conn flightConn, initialState handshakeState) error {
 	state := initialState
 	defer func() {
+		s.received.release()
 		close(s.closed)
 	}()
 	for {
@@ -245,6 +276,8 @@ func (s *handshakeFSM) prepare(ctx context.Context, conn flightConn) (handshakeS
 		return handshakeErrored, err
 	}
 
+	s.peerRetransmitAfter = time.Time{}
+	s.peerRetransmitInterval = 0
 	s.flights = pkts
 	epoch := s.cfg.initialEpoch
 	nextEpoch := epoch
@@ -280,6 +313,8 @@ func (s *handshakeFSM) send(ctx context.Context, c flightConn) (handshakeState, 
 }
 
 func (s *handshakeFSM) wait(ctx context.Context, conn flightConn) (handshakeState, error) { //nolint:gocognit,cyclop
+	s.received.release()
+
 	parse, errFlight := s.currentFlight.getFlightParser()
 	if errFlight != nil {
 		if alertErr := conn.notify(ctx, alert.Fatal, alert.InternalError); alertErr != nil {
@@ -290,17 +325,13 @@ func (s *handshakeFSM) wait(ctx context.Context, conn flightConn) (handshakeStat
 	}
 
 	retransmitTimer := time.NewTimer(s.retransmitInterval)
+	defer retransmitTimer.Stop()
+	cookieRetry := false
 	for {
 		select {
 		case state := <-conn.recvHandshake():
-			if !state.isRetransmit {
-				// only reset retransmit interval on non-retransmit state
-				// https://github.com/pion/dtls/issues/758
-				s.retransmitInterval = s.cfg.initialRetransmitInterval
-			}
-
+			s.received.retain(state)
 			nextFlight, alert, err := parse(ctx, conn, s.state, s.cache, s.cfg)
-			close(state.done)
 			if alert != nil {
 				if alertErr := conn.notify(ctx, alert.Level, alert.Description); alertErr != nil {
 					if err != nil {
@@ -312,7 +343,26 @@ func (s *handshakeFSM) wait(ctx context.Context, conn flightConn) (handshakeStat
 				return handshakeErrored, err
 			}
 			if nextFlight == 0 {
+				s.received.release()
+				if s.shouldRetransmitClientHello(state) {
+					if s.currentFlight != flight2 {
+						s.backoffPeerRetransmit()
+					}
+
+					return handshakeSending, nil
+				}
+
 				break
+			}
+			if s.currentFlight == flight3 && nextFlight == flight3 {
+				// New cookies do not reset the timer.
+				s.received.release()
+				cookieRetry = true
+
+				break
+			}
+			if !state.isRetransmit {
+				s.retransmitInterval = s.cfg.initialRetransmitInterval
 			}
 			s.cfg.log.Tracef(
 				"[handshake:%s] %s -> %s",
@@ -328,19 +378,17 @@ func (s *handshakeFSM) wait(ctx context.Context, conn flightConn) (handshakeStat
 			return handshakePreparing, nil
 
 		case <-retransmitTimer.C:
+			if cookieRetry {
+				s.backoffRetransmit()
+
+				return handshakePreparing, nil
+			}
 			if !s.retransmit {
 				return handshakeWaiting, nil
 			}
 
-			// RFC 4347 4.2.4.1:
-			// Implementations SHOULD use an initial timer value of 1 second (the minimum defined in RFC 2988 [RFC2988])
-			// and double the value at each retransmission, up to no less than the RFC 2988 maximum of 60 seconds.
-			if !s.cfg.disableRetransmitBackoff {
-				s.retransmitInterval *= 2
-			}
-			if s.retransmitInterval > time.Second*60 {
-				s.retransmitInterval = time.Second * 60
-			}
+			s.backoffRetransmit()
+			s.backoffPeerRetransmit()
 
 			return handshakeSending, nil
 		case <-ctx.Done():
@@ -352,6 +400,8 @@ func (s *handshakeFSM) wait(ctx context.Context, conn flightConn) (handshakeStat
 }
 
 func (s *handshakeFSM) finish(ctx context.Context, c flightConn) (handshakeState, error) {
+	s.received.release()
+
 	select {
 	case state := <-c.recvHandshake():
 		close(state.done)
@@ -363,4 +413,36 @@ func (s *handshakeFSM) finish(ctx context.Context, c flightConn) (handshakeState
 	case <-ctx.Done():
 		return handshakeErrored, ctx.Err()
 	}
+}
+
+// Back off timer-driven retries without shortening a configured interval above
+// the normal cap. Clamp before doubling to avoid duration overflow.
+// https://www.rfc-editor.org/rfc/rfc6347.html#section-4.2.4.1
+func (s *handshakeFSM) backoffRetransmit() {
+	if !s.cfg.disableRetransmitBackoff && s.retransmitInterval < time.Minute {
+		s.retransmitInterval = min(s.retransmitInterval, 30*time.Second) * 2
+	}
+}
+
+// Allow the first repeated ClientHello to recover a lost response immediately.
+// After any retransmission, further repeats must wait for the backed-off interval.
+func (s *handshakeFSM) shouldRetransmitClientHello(state recvHandshakeState) bool {
+	if state.isClientHelloRetransmit && s.currentFlight == flight2 {
+		return true
+	}
+
+	return state.isClientHelloRetransmit &&
+		(s.currentFlight == flight4 || s.currentFlight == flight4b) &&
+		!time.Now().Before(s.peerRetransmitAfter)
+}
+
+// Peer-triggered recovery uses the default interval even when the caller has
+// effectively disabled timer-driven retries with a very large FlightInterval.
+func (s *handshakeFSM) backoffPeerRetransmit() {
+	if s.peerRetransmitInterval == 0 {
+		s.peerRetransmitInterval = initialTickerInterval
+	} else if !s.cfg.disableRetransmitBackoff {
+		s.peerRetransmitInterval = min(s.peerRetransmitInterval, 30*time.Second) * 2
+	}
+	s.peerRetransmitAfter = time.Now().Add(s.peerRetransmitInterval)
 }
