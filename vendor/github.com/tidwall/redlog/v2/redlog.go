@@ -1,12 +1,12 @@
 // Package redlog provides a Redis compatible logger.
-//   http://build47.com/redis-log-format-levels/
+//
+//	http://build47.com/redis-log-format-levels/
 package redlog
 
 import (
 	"bufio"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"os"
 	"strconv"
@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/crypto/ssh/terminal"
+	"golang.org/x/term"
 )
 
 const (
@@ -62,13 +62,14 @@ type Logger struct {
 }
 
 // New sets the level of the logger.
-//   0 - Debug
-//   1 - Verbose
-//   2 - Notice
-//   3 - Warning
+//
+//	0 - Debug
+//	1 - Verbose
+//	2 - Notice
+//	3 - Warning
 func New(wr io.Writer, opts *Options) *Logger {
 	if wr == nil {
-		wr = ioutil.Discard
+		wr = io.Discard
 	}
 	if opts == nil {
 		opts = DefaultOptions
@@ -90,7 +91,7 @@ func New(wr io.Writer, opts *Options) *Logger {
 	l.SetApp(opts.App)
 	l.level = opts.Level
 	l.pid = os.Getpid()
-	if f, ok := wr.(*os.File); ok && terminal.IsTerminal(int(f.Fd())) {
+	if f, ok := wr.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		l.tty = true
 	}
 	return l
@@ -308,7 +309,7 @@ func (l *Logger) write(level int, args []interface{}) {
 //go:noinline
 func write(useFormat bool, l *Logger, app byte, level int, format string,
 	args []interface{}) {
-	if l.wr == ioutil.Discard {
+	if l.wr == io.Discard {
 		return
 	}
 	var prefix []byte
@@ -394,7 +395,7 @@ func init() {
 		}
 		idx = strings.Index(msg, "raft: entering ")
 		if idx != -1 {
-			if strings.Index(msg[idx:], " state:") != -1 {
+			if strings.Contains(msg[idx:], " state:") {
 				level = levelWarning
 			}
 		}
@@ -404,7 +405,7 @@ func init() {
 
 // RedisLogColorizer filters the Redis log output and colorizes it.
 func RedisLogColorizer(wr io.Writer) io.Writer {
-	if f, ok := wr.(*os.File); !ok || !terminal.IsTerminal(int(f.Fd())) {
+	if f, ok := wr.(*os.File); !ok || !term.IsTerminal(int(f.Fd())) {
 		return wr
 	}
 	pr, pw := io.Pipe()

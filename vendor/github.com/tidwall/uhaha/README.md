@@ -1,5 +1,5 @@
 <p align="center">
-	<img src="logo.png" border=0 width=500 alt="uhaha">
+	<img src="/.github/images/logo.png" border=0 width=500 alt="uhaha">
 </p>
 <p align="center">
 <a href="https://godoc.org/github.com/tidwall/uhaha"><img src="https://img.shields.io/badge/api-reference-blue.svg?style=flat-square" alt="GoDoc"></a>
@@ -10,7 +10,7 @@
 Uhaha is a framework for building highly available Raft-based data applications in Go. 
 This is basically an upgrade to the [Finn](https://github.com/tidwall/finn) project, but has an updated API, better security features (TLS and auth passwords), 
 customizable services, deterministic time, recalculable random numbers, simpler snapshots, a smaller network footprint, and more.
-Under the hood it utilizes [hashicorp/raft](https://github.com/hashicorp/raft), [tidwall/redcon](https://github.com/tidwall/redcon), and [syndtr/goleveldb](https://github.com/syndtr/goleveldb).
+Under the hood it utilizes [hashicorp/raft](https://github.com/hashicorp/raft), [tidwall/redcon](https://github.com/tidwall/redcon), and [tidwall/wal](https://github.com/tidwall/wal).
 
 ## Features
 
@@ -150,10 +150,12 @@ There are a number built-in commands for managing and monitor the cluster.
 VERSION                                 # show the application version
 MACHINE                                 # show information about the state machine
 RAFT LEADER                             # show the address of the current raft leader
-RAFT INFO [pattern]                     # show information about the raft server and cluster
+RAFT INFO [pattern ...]                 # show information about the raft server and cluster
 RAFT SERVER LIST                        # show all servers in cluster
-RAFT SERVER ADD id address              # add a server to cluster
+RAFT SERVER ADD id address [NONVOTER]   # add a server to cluster
 RAFT SERVER REMOVE id                   # remove a server from the cluster
+RAFT SERVER PROMOTE id                  # promote a server from non-voter to voter
+RAFT SERVER DEMOTE id                   # demote a server from voter to non-voter
 RAFT SNAPSHOT NOW                       # make a snapshot of the data
 RAFT SNAPSHOT LIST                      # show a list of all snapshots on server
 RAFT SNAPSHOT FILE id                   # show the file path of a snapshot on server
@@ -258,7 +260,7 @@ redis-cli -h 10.0.0.1 -p 11001 --tls --cacert rootCA.pem -a my-secret
 
 ## Command-line options
 
-Below are all of the command line options.
+Below are the primary command line options.
 
 ```
 Usage: my-uhaha-app [-n id] [-a addr] [options]
@@ -269,7 +271,6 @@ Basic options:
   -a addr          : bind to address  (default: 127.0.0.1:11001)
   -n id            : node ID  (default: 1)
   -d dir           : data directory  (default: data)
-  -j addr          : leader address of a cluster to join
   -l level         : log level  (default: info) [debug,verb,info,warn,silent]
 
 Security options:
@@ -281,6 +282,11 @@ Networking options:
   --advertise addr : advertise address  (default: network bound address)
 
 Advanced options:
+  --join addr      : join a cluster using the leader address. This flag is 
+                     ignored if server has already been added to a cluster.
+  --nonvoter       : when used with the --join flag this server will be added as
+                     a non-voter. This flag is ignored if server has already
+                     been added to a cluster.
   --nosync         : turn off syncing data to disk after every write. This leads
                      to faster write operations but opens up the chance for data
                      loss due to catastrophic events such as power failure.
@@ -296,8 +302,3 @@ Advanced options:
                      operation is ignored when a data directory already exists.
                      Cannot be used with -j flag.
 ```
-
-
-
-
-
