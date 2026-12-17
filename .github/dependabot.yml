@@ -14,3 +14,26 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+    ignore:
+      # kad-dht v0.42.0 dropped the leading context.Context argument from
+      # dht.New and the dual.New wrapper, but the pinned consumers still call
+      # the ctx-first form: hsanjuan/ipfs-lite v1.8.6 (latest release) and
+      # IceFireDB/icefiredb-crdt-kv v0.3.0 (latest release). kubo is capped
+      # because v0.43.0 is the first release that pins kad-dht v0.42+.
+      #
+      # This is a version cap, not a freeze. The conservative targets
+      # (kad-dht 0.40.x/0.41.x and kubo 0.41.x/0.42.x) stay on the ctx-first
+      # API and are still proposed, as are patch releases below the caps.
+      # go-libp2p is deliberately not ignored: v0.52.0 builds and passes
+      # `go test -tags alltest` on top of the current tree, and the API
+      # break comes from kad-dht, not from go-libp2p.
+      #
+      # Caveat: version ranges in `ignore` also filter Dependabot security
+      # updates, so a fix released only in a version above the caps will not
+      # raise a PR. The capped versions cannot build here anyway. Delete
+      # these rules once ipfs-lite and icefiredb-crdt-kv are retagged with
+      # the ctx-less API (see https://github.com/IceFireDB/IceFireDB/pull/1075).
+      - dependency-name: "github.com/libp2p/go-libp2p-kad-dht"
+        versions: [">= 0.42.0"]
+      - dependency-name: "github.com/ipfs/kubo"
+        versions: [">= 0.43.0"]
