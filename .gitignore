@@ -29,3 +29,7 @@ release_bin
 
 # Local environment file (never commit secrets/config)
 .env
+
+# Agent workspaces and one-off planning artifacts (keep them out of the tree)
+docs/superpowers/
+.claude/
