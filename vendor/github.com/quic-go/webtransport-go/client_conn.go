@@ -30,7 +30,8 @@ type ClientConn struct {
 var _ http.RoundTripper = &ClientConn{}
 
 // NewClientConn creates a WebTransport client connection on an existing QUIC connection.
-// The QUIC connection must have datagrams and stream reset partial delivery enabled on both endpoints.
+// The QUIC connection must have datagrams and stream reset partial delivery enabled on both endpoints,
+// and stream credit release enabled locally.
 // It must only be called once per QUIC connection.
 // The caller owns the QUIC connection and closes it when done.
 func (d *Transport) NewClientConn(qconn *quic.Conn) (*ClientConn, error) {
@@ -41,6 +42,9 @@ func (d *Transport) NewClientConn(qconn *quic.Conn) (*ClientConn, error) {
 	}
 	if !state.SupportsStreamResetPartialDelivery.Local {
 		return nil, errors.New("webtransport: stream reset partial delivery required, enable it via QUICConfig.EnableStreamResetPartialDelivery")
+	}
+	if !state.RequireStreamCreditRelease {
+		return nil, errors.New("webtransport: stream credit release required, enable it via QUICConfig.RequireStreamCreditRelease")
 	}
 
 	var config Config
@@ -77,6 +81,7 @@ func (d *Transport) NewClientConn(qconn *quic.Conn) (*ClientConn, error) {
 			go func() {
 				typ, err := quicvarint.Peek(str)
 				if err != nil {
+					rejectStream(str, http3.ErrCodeGeneralProtocolError)
 					return
 				}
 				if typ != webTransportFrameType {
@@ -86,11 +91,13 @@ func (d *Transport) NewClientConn(qconn *quic.Conn) (*ClientConn, error) {
 				r := &byteCountingReader{ByteReader: quicvarint.NewReader(str)}
 				// read the frame type (already peeked above)
 				if _, err := quicvarint.Read(r); err != nil {
+					rejectStream(str, http3.ErrCodeGeneralProtocolError)
 					return
 				}
 				// read the session ID
 				id, err := quicvarint.Read(r)
 				if err != nil {
+					rejectStream(str, http3.ErrCodeGeneralProtocolError)
 					return
 				}
 				if !isValidSessionID(id) {
@@ -112,6 +119,8 @@ func (d *Transport) NewClientConn(qconn *quic.Conn) (*ClientConn, error) {
 			go func() {
 				typ, err := quicvarint.Peek(str)
 				if err != nil {
+					// The peer may close a unidirectional stream before sending the stream type (RFC 9114, Section 6.2).
+					rejectUniStream(str, http3.ErrCodeNoError)
 					return
 				}
 				if typ != webTransportUniStreamType {
@@ -121,12 +130,13 @@ func (d *Transport) NewClientConn(qconn *quic.Conn) (*ClientConn, error) {
 				r := &byteCountingReader{ByteReader: quicvarint.NewReader(str)}
 				// read the stream type (already peeked above)
 				if _, err := quicvarint.Read(r); err != nil {
+					rejectUniStream(str, http3.ErrCodeGeneralProtocolError)
 					return
 				}
 				// read the session ID
 				id, err := quicvarint.Read(r)
 				if err != nil {
-					str.CancelRead(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
+					rejectUniStream(str, http3.ErrCodeGeneralProtocolError)
 					return
 				}
 				if !isValidSessionID(id) {
@@ -264,6 +274,7 @@ func (c *ClientConn) dial(ctx context.Context, u *url.URL, reqHdr http.Header) (
 		protocol,
 		c.config.sessionFlowControl(settings),
 	)
+	go sess.writeToConnectStream()
 	c.sessMgr.AddSession(sessID, sess)
 	return rsp, sess, nil
 }

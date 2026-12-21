@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 // Stream is a bidirectional WebTransport stream.
@@ -45,6 +46,7 @@ func (s *Stream) StreamID() quic.StreamID {
 // Write writes data to the stream.
 // Write can be made to time out using [Stream.SetWriteDeadline] or [Stream.SetDeadline].
 // If the stream was canceled, the error is a [StreamError].
+// If the stream was closed, the error is [ErrStreamClosed].
 func (s *Stream) Write(b []byte) (int, error) {
 	return s.sendStr.Write(b)
 }
@@ -70,6 +72,7 @@ func (s *Stream) CancelRead(e StreamErrorCode) {
 
 // Close closes the send-direction of the stream.
 // It does not close the receive-direction of the stream.
+// It must not be called concurrently with [Stream.Write].
 func (s *Stream) Close() error {
 	return s.sendStr.Close()
 }
@@ -135,6 +138,19 @@ func maybeConvertStreamError(err error) error {
 		}
 	}
 	return err
+}
+
+// rejectStream cancels both directions of an incoming stream and releases its stream credit.
+func rejectStream(str *quic.Stream, code http3.ErrCode) {
+	str.CancelRead(quic.StreamErrorCode(code))
+	str.CancelWrite(quic.StreamErrorCode(code))
+	str.ReleaseStreamCredit()
+}
+
+// rejectUniStream cancels an incoming unidirectional stream and releases its stream credit.
+func rejectUniStream(str *quic.ReceiveStream, code http3.ErrCode) {
+	str.CancelRead(quic.StreamErrorCode(code))
+	str.ReleaseStreamCredit()
 }
 
 func isTimeoutError(err error) bool {
