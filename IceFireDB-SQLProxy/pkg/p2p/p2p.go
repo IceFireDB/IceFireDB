@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/mr-tron/base58/base58"
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multihash"
 	"github.com/sirupsen/logrus"
 )
@@ -59,34 +61,51 @@ and a Peer Discovery service is created from this Kademlia DHT. The PubSub handl
 created on the host using the peer discovery service created prior.
 */
 
-func NewP2P(serviceName string, nodeHostIP string, nodeHostPort int) *P2P {
+// Options controls how a node joins the network.
+type Options struct {
+	// Bootstrap enables the public Kademlia DHT, which is how nodes discover each other
+	// by service name without being configured with addresses. It requires reachability
+	// of the public bootstrap peers, so a private network should turn it off and list
+	// Peers instead.
+	Bootstrap bool
+	// Peers are multiaddrs dialled at startup, for example
+	// "/ip4/10.0.0.5/tcp/4001/p2p/12D3KooW...". With Bootstrap off this is the only way
+	// a node learns about its peers.
+	Peers []string
+}
+
+func NewP2P(serviceName string, nodeHostIP string, nodeHostPort int, opts Options) *P2P {
 	// Setup a background context
 	ctx := context.Background()
 
-	// Setup a P2P Host Node
-	nodehost, kaddht := setupHost(ctx, nodeHostIP, nodeHostPort)
+	// Setup a P2P Host Node. In private mode the DHT is a client with no public
+	// bootstrap peers, and pubsub discovery is disabled, so a node configured with
+	// p2p.bootstrapPeers never joins the public IPFS network.
+	nodehost, kaddht := setupHost(ctx, nodeHostIP, nodeHostPort, opts.Bootstrap)
 	// Debug log
 	logrus.Infoln("Setup the p2p host,listen on", nodehost.Addrs())
 	log.Println("MY P2P Node ID", nodehost.ID())
 
-	// Bootstrap the Kad DHT
-	bootstrapDHT(ctx, nodehost, kaddht)
+	if opts.Bootstrap {
+		// Bootstrap the Kad DHT
+		bootstrapDHT(ctx, nodehost, kaddht)
 
-	// Debug log
-	logrus.Debugln("Bootstrapped the Kademlia DHT and Connected to Bootstrap Peers")
+		// Debug log
+		logrus.Debugln("Bootstrapped the Kademlia DHT and Connected to Bootstrap Peers")
+	}
 
 	// Create a peer discovery service using the Kad DHT
 	routingdiscovery := discoveryRouting.NewRoutingDiscovery(kaddht)
 	// Debug log
 	logrus.Debugln("Created the Peer Discovery Service.")
 
-	// Create a PubSub handler with the routing discovery PubSu
-	pubsubhandler := setupPubSub(ctx, nodehost, routingdiscovery)
+	// Create a PubSub handler. Discovery is only installed for the public-DHT mode;
+	// in private mode gossipsub meshes over the configured peer connections.
+	pubsubhandler := setupPubSub(ctx, nodehost, routingdiscovery, opts.Bootstrap)
 	// Debug log
 	logrus.Debugln("Created the PubSub Handler.")
 
-	// Return the P2P object
-	return &P2P{
+	p := &P2P{
 		Ctx:       ctx,
 		Host:      nodehost,
 		KadDHT:    kaddht,
@@ -94,6 +113,70 @@ func NewP2P(serviceName string, nodeHostIP string, nodeHostPort int) *P2P {
 		PubSub:    pubsubhandler,
 		service:   serviceName,
 	}
+
+	if len(opts.Peers) > 0 {
+		connected, err := p.ConnectToPeers(opts.Peers)
+		if err != nil {
+			logrus.Errorf("connected to %d/%d configured p2p peers: %v", connected, len(opts.Peers), err)
+		} else {
+			logrus.Infof("connected to %d/%d configured p2p peers", connected, len(opts.Peers))
+		}
+	}
+
+	return p
+}
+
+// PeerID returns this node's libp2p identity, which is what p2p.allowedPeers lists.
+func (p *P2P) PeerID() string {
+	if p == nil || p.Host == nil {
+		return ""
+	}
+	return p.Host.ID().String()
+}
+
+// Addrs returns the multiaddrs this node is reachable at. They are the values to put in
+// another node's p2p.bootstrapPeers.
+func (p *P2P) Addrs() []string {
+	if p == nil || p.Host == nil {
+		return nil
+	}
+	var out []string
+	for _, addr := range p.Host.Addrs() {
+		out = append(out, fmt.Sprintf("%s/p2p/%s", addr.String(), p.Host.ID()))
+	}
+	return out
+}
+
+// ConnectToPeers dials each multiaddr and reports how many connections succeeded.
+func (p *P2P) ConnectToPeers(addrs []string) (int, error) {
+	if p == nil || p.Host == nil {
+		return 0, errors.New("p2p host is not initialised")
+	}
+
+	connected := 0
+	var errs []error
+	for _, addr := range addrs {
+		maddr, err := ma.NewMultiaddr(addr)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid multiaddr %q: %w", addr, err))
+			continue
+		}
+		info, err := peer.AddrInfoFromP2pAddr(maddr)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("multiaddr %q carries no peer id: %w", addr, err))
+			continue
+		}
+		ctx, cancel := context.WithTimeout(p.Ctx, 10*time.Second)
+		err = p.Host.Connect(ctx, *info)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("connect %s: %w", addr, err))
+			continue
+		}
+		connected++
+	}
+
+	return connected, errors.Join(errs...)
 }
 
 // A method of P2P to connect to service peers.
@@ -165,7 +248,7 @@ func (p2p *P2P) AnnounceConnect() {
 
 // A function that generates the p2p configuration options and creates a
 // libp2p host object for the given context. The created host is returned
-func setupHost(ctx context.Context, nodeHostIP string, nodeHostPort int) (host.Host, *dht.IpfsDHT) {
+func setupHost(ctx context.Context, nodeHostIP string, nodeHostPort int, bootstrap bool) (host.Host, *dht.IpfsDHT) {
 	// Set up the host identity options
 	prvkey, pubkey, err := crypto.GenerateKeyPair(
 		crypto.Ed25519, // Select your key type. Ed25519 are nice short
@@ -303,7 +386,7 @@ func setupHost(ctx context.Context, nodeHostIP string, nodeHostPort int) (host.H
 		libp2p.NATPortMap(),
 		// Let this host use the DHT to find other hosts
 		libp2p.Routing(func(h host.Host) (routing.PeerRouting, error) {
-			idht, err = setupKadDHT(ctx, h)
+			idht, err = setupKadDHT(ctx, h, bootstrap)
 			return idht, err
 		}),
 		// If you want to help other peers to figure out if they are behind
@@ -327,19 +410,23 @@ func setupHost(ctx context.Context, nodeHostIP string, nodeHostPort int) (host.H
 }
 
 // A function that generates a Kademlia DHT object and returns it
-func setupKadDHT(ctx context.Context, nodehost host.Host) (*dht.IpfsDHT, error) {
-	// Create DHT server mode option
-	dhtmode := dht.Mode(dht.ModeServer)
-	// Retrieve the list of bootstrap peer addresses
-	bootstrappeers := dht.GetDefaultBootstrapPeerAddrInfos()
-	// Create the DHT bootstrap peers option
-	dhtpeers := dht.BootstrapPeers(bootstrappeers...)
+func setupKadDHT(ctx context.Context, nodehost host.Host, bootstrap bool) (*dht.IpfsDHT, error) {
+	// Public mode is a full DHT server with the standard bootstrap peers. Private
+	// mode is a client with no bootstrap peers: it still satisfies libp2p's routing
+	// interface, but it never dials the public network on its own.
+	opts := []dht.Option{dht.Mode(dht.ModeClient)}
+	if bootstrap {
+		opts = []dht.Option{
+			dht.Mode(dht.ModeServer),
+			dht.BootstrapPeers(dht.GetDefaultBootstrapPeerAddrInfos()...),
+		}
+	}
 
 	// Trace log
 	logrus.Traceln("Generated DHT Configuration.")
 
-	// Start a Kademlia DHT on the host in server mode
-	kaddht, err := dht.New(ctx, nodehost, dhtmode, dhtpeers)
+	// Start a Kademlia DHT on the host
+	kaddht, err := dht.New(ctx, nodehost, opts...)
 	// Handle any potential error
 	if err != nil {
 		logrus.WithFields(logrus.Fields{
@@ -353,9 +440,15 @@ func setupKadDHT(ctx context.Context, nodehost host.Host) (*dht.IpfsDHT, error) 
 
 // A function that generates a PubSub Handler object and returns it
 // Requires a node host and a routing discovery service.
-func setupPubSub(ctx context.Context, nodehost host.Host, routingdiscovery *discoveryRouting.RoutingDiscovery) *pubsub.PubSub {
-	// Create a new PubSub service which uses a GossipSub router
-	pubsubhandler, err := pubsub.NewGossipSub(ctx, nodehost, pubsub.WithDiscovery(routingdiscovery))
+func setupPubSub(ctx context.Context, nodehost host.Host, routingdiscovery *discoveryRouting.RoutingDiscovery, discover bool) *pubsub.PubSub {
+	// Create a new PubSub service which uses a GossipSub router. Discovery is the
+	// only path by which a private node could end up talking to the public DHT, so
+	// it is installed only when the operator asked for public discovery.
+	var opts []pubsub.Option
+	if discover {
+		opts = append(opts, pubsub.WithDiscovery(routingdiscovery))
+	}
+	pubsubhandler, err := pubsub.NewGossipSub(ctx, nodehost, opts...)
 	// Handle any potential error
 	if err != nil {
 		logrus.WithFields(logrus.Fields{
