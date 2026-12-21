@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"math/bits"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -23,6 +22,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -366,7 +366,7 @@ func (rpc *RPC) split(limit, controlLimit int) iter.Seq[*RPC] {
 			// splitting a message.
 			for _, msg := range rpc.Publish {
 				// We know the message field number is <15 so this is safe.
-				incrementalSize := pbFieldNumberLT15Size + sizeOfEmbeddedMsg(proto.Size(msg))
+				incrementalSize := pbFieldNumberLT15Size + protowire.SizeBytes(proto.Size(msg))
 				if nextRPCSize+incrementalSize > limit {
 					// The message doesn't fit. Let's set the messages that did fit
 					// into this RPC, yield it, then make a new one
@@ -412,151 +412,155 @@ func (rpc *RPC) split(limit, controlLimit int) iter.Seq[*RPC] {
 			return
 		}
 
-		// We have to split the RPC into multiple parts
+		// We have to split the RPC into multiple parts.
+		// Track an upper bound (est >= proto.Size(&nextRPC.RPC)) so splitting
+		// stays O(n) without re-measuring nextRPC on every append.
+		// A complete field has an exact size. A message that can still grow
+		// (Control, IWANT, IDONTWANT, IHAVE) reserves a worst-case length prefix.
+		const maxFieldOverhead = pbFieldNumberLT15Size + binary.MaxVarintLen64
+		fieldSize := func(n int) int {
+			return pbFieldNumberLT15Size + protowire.SizeBytes(n)
+		}
+		// est is our own arithmetic, not a library measurement, so keep a margin.
+		effLimit := min(limit, controlLimit)
+		effLimit -= min(splitSizeMargin, max(effLimit, 0)/50)
 		nextRPC = &RPC{from: rpc.from}
+		est := 0
 
 		// Merge/Append Subscriptions
 		for _, sub := range rpc.Subscriptions {
-			if nextRPC.Subscriptions = append(nextRPC.Subscriptions, sub); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-				nextRPC.Subscriptions = nextRPC.Subscriptions[:len(nextRPC.Subscriptions)-1]
+			subEst := fieldSize(proto.Size(sub))
+			if est > 0 && est+subEst > effLimit {
 				if !yield(nextRPC) {
 					return
 				}
-
 				nextRPC = &RPC{from: rpc.from}
-				nextRPC.Subscriptions = append(nextRPC.Subscriptions, sub)
+				est = 0
 			}
+			nextRPC.Subscriptions = append(nextRPC.Subscriptions, sub)
+			est += subEst
 		}
 
 		// Merge/Append Control messages
 		if ctl := rpc.Control; ctl != nil {
-			if nextRPC.Control == nil {
-				nextRPC.Control = &pb.ControlMessage{}
-				if nextRPC.exceedsSizeLimits(limit, controlLimit) {
-					nextRPC.Control = nil
-					if !yield(nextRPC) {
-						return
-					}
-					nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{}}, from: rpc.from}
+			flushForControl := func(needed int) bool {
+				ctlOverhead := 0
+				if nextRPC.Control == nil {
+					ctlOverhead = maxFieldOverhead
 				}
+				if est > 0 && est+ctlOverhead+needed > effLimit {
+					if !yield(nextRPC) {
+						return false
+					}
+					nextRPC = &RPC{from: rpc.from}
+					est = 0
+					ctlOverhead = maxFieldOverhead
+				}
+				if nextRPC.Control == nil {
+					nextRPC.Control = &pb.ControlMessage{}
+					est += ctlOverhead
+				}
+				return true
 			}
 
 			if extensions := ctl.GetExtensions(); extensions != nil {
-				if nextRPC.Control.Extensions = extensions; nextRPC.exceedsSizeLimits(limit, controlLimit) {
-					nextRPC.Control.Extensions = nil
-					if !yield(nextRPC) {
-						return
-					}
-
-					nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-						Extensions: extensions,
-					}}, from: rpc.from}
+				extEst := fieldSize(proto.Size(extensions))
+				if !flushForControl(extEst) {
+					return
 				}
+				nextRPC.Control.Extensions = extensions
+				est += extEst
 			}
 
 			for _, graft := range ctl.GetGraft() {
-				if nextRPC.Control.Graft = append(nextRPC.Control.Graft, graft); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-					nextRPC.Control.Graft = nextRPC.Control.Graft[:len(nextRPC.Control.Graft)-1]
-					if !yield(nextRPC) {
-						return
-					}
-					nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{}}, from: rpc.from}
-					nextRPC.Control.Graft = append(nextRPC.Control.Graft, graft)
+				graftEst := fieldSize(proto.Size(graft))
+				if !flushForControl(graftEst) {
+					return
 				}
+				nextRPC.Control.Graft = append(nextRPC.Control.Graft, graft)
+				est += graftEst
 			}
 
 			for _, prune := range ctl.GetPrune() {
-				if nextRPC.Control.Prune = append(nextRPC.Control.Prune, prune); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-					nextRPC.Control.Prune = nextRPC.Control.Prune[:len(nextRPC.Control.Prune)-1]
-					if !yield(nextRPC) {
-						return
-					}
-					nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{}}, from: rpc.from}
-					nextRPC.Control.Prune = append(nextRPC.Control.Prune, prune)
+				pruneEst := fieldSize(proto.Size(prune))
+				if !flushForControl(pruneEst) {
+					return
 				}
+				nextRPC.Control.Prune = append(nextRPC.Control.Prune, prune)
+				est += pruneEst
 			}
 
 			for _, iwant := range ctl.GetIwant() {
-				if len(nextRPC.Control.Iwant) == 0 {
-					// Initialize with a single IWANT.
-					// For IWANTs we don't need more than a single one,
-					// since there are no topic IDs here.
-					newIWant := &pb.ControlIWant{}
-					if nextRPC.Control.Iwant = append(nextRPC.Control.Iwant, newIWant); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-						nextRPC.Control.Iwant = nextRPC.Control.Iwant[:len(nextRPC.Control.Iwant)-1]
-						if !yield(nextRPC) {
-							return
-						}
-						nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-							Iwant: []*pb.ControlIWant{newIWant},
-						}}, from: rpc.from}
-					}
-				}
 				for _, msgID := range iwant.GetMessageIDs() {
-					if nextRPC.Control.Iwant[0].MessageIDs = append(nextRPC.Control.Iwant[0].MessageIDs, msgID); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-						nextRPC.Control.Iwant[0].MessageIDs = nextRPC.Control.Iwant[0].MessageIDs[:len(nextRPC.Control.Iwant[0].MessageIDs)-1]
-						if !yield(nextRPC) {
-							return
-						}
-						nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-							Iwant: []*pb.ControlIWant{{MessageIDs: []string{msgID}}},
-						}}, from: rpc.from}
+					idEst := fieldSize(len(msgID))
+					needed := idEst
+					if nextRPC.Control == nil || len(nextRPC.Control.Iwant) == 0 {
+						needed += maxFieldOverhead
 					}
+					if !flushForControl(needed) {
+						return
+					}
+					if len(nextRPC.Control.Iwant) == 0 {
+						nextRPC.Control.Iwant = []*pb.ControlIWant{{}}
+						est += maxFieldOverhead
+					}
+					nextRPC.Control.Iwant[0].MessageIDs = append(nextRPC.Control.Iwant[0].MessageIDs, msgID)
+					est += idEst
 				}
 			}
 
 			for _, idontwant := range ctl.GetIdontwant() {
-				if len(nextRPC.Control.Idontwant) == 0 {
-					newIDontWant := &pb.ControlIDontWant{}
-					if nextRPC.Control.Idontwant = append(nextRPC.Control.Idontwant, newIDontWant); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-						nextRPC.Control.Idontwant = nextRPC.Control.Idontwant[:len(nextRPC.Control.Idontwant)-1]
-						if !yield(nextRPC) {
-							return
-						}
-						nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-							Idontwant: []*pb.ControlIDontWant{newIDontWant},
-						}}, from: rpc.from}
-					}
-				}
 				for _, msgID := range idontwant.GetMessageIDs() {
-					if nextRPC.Control.Idontwant[0].MessageIDs = append(nextRPC.Control.Idontwant[0].MessageIDs, msgID); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-						nextRPC.Control.Idontwant[0].MessageIDs = nextRPC.Control.Idontwant[0].MessageIDs[:len(nextRPC.Control.Idontwant[0].MessageIDs)-1]
-						if !yield(nextRPC) {
-							return
-						}
-						nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-							Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{msgID}}},
-						}}, from: rpc.from}
+					idEst := fieldSize(len(msgID))
+					needed := idEst
+					if nextRPC.Control == nil || len(nextRPC.Control.Idontwant) == 0 {
+						needed += maxFieldOverhead
 					}
+					if !flushForControl(needed) {
+						return
+					}
+					if len(nextRPC.Control.Idontwant) == 0 {
+						nextRPC.Control.Idontwant = []*pb.ControlIDontWant{{}}
+						est += maxFieldOverhead
+					}
+					nextRPC.Control.Idontwant[0].MessageIDs = append(nextRPC.Control.Idontwant[0].MessageIDs, msgID)
+					est += idEst
 				}
 			}
 
 			for _, ihave := range ctl.GetIhave() {
-				if len(nextRPC.Control.Ihave) == 0 ||
-					nextRPC.Control.Ihave[len(nextRPC.Control.Ihave)-1].TopicID != ihave.TopicID {
-					// Start a new IHAVE if we are referencing a new topic ID
-					newIhave := &pb.ControlIHave{TopicID: ihave.TopicID}
-					if nextRPC.Control.Ihave = append(nextRPC.Control.Ihave, newIhave); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-						nextRPC.Control.Ihave = nextRPC.Control.Ihave[:len(nextRPC.Control.Ihave)-1]
-						if !yield(nextRPC) {
-							return
-						}
-						nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-							Ihave: []*pb.ControlIHave{newIhave},
-						}}, from: rpc.from}
+				topicEst := 0
+				if ihave.TopicID != nil {
+					topicEst = fieldSize(len(*ihave.TopicID))
+				}
+				if len(ihave.GetMessageIDs()) == 0 {
+					needed := maxFieldOverhead + topicEst
+					if !flushForControl(needed) {
+						return
 					}
+					nextRPC.Control.Ihave = append(nextRPC.Control.Ihave, &pb.ControlIHave{TopicID: ihave.TopicID})
+					est += needed
+					continue
 				}
 				for _, msgID := range ihave.GetMessageIDs() {
-					lastIHave := nextRPC.Control.Ihave[len(nextRPC.Control.Ihave)-1]
-					if lastIHave.MessageIDs = append(lastIHave.MessageIDs, msgID); nextRPC.exceedsSizeLimits(limit, controlLimit) {
-						lastIHave.MessageIDs = lastIHave.MessageIDs[:len(lastIHave.MessageIDs)-1]
-						if !yield(nextRPC) {
-							return
-						}
-						nextRPC = &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
-							Ihave: []*pb.ControlIHave{{TopicID: ihave.TopicID, MessageIDs: []string{msgID}}},
-						}}, from: rpc.from}
+					idEst := fieldSize(len(msgID))
+					needNew := nextRPC.Control == nil || len(nextRPC.Control.Ihave) == 0 ||
+						nextRPC.Control.Ihave[len(nextRPC.Control.Ihave)-1].TopicID != ihave.TopicID
+					needed := idEst
+					if needNew {
+						needed += maxFieldOverhead + topicEst
 					}
+					if !flushForControl(needed) {
+						return
+					}
+					if len(nextRPC.Control.Ihave) == 0 ||
+						nextRPC.Control.Ihave[len(nextRPC.Control.Ihave)-1].TopicID != ihave.TopicID {
+						nextRPC.Control.Ihave = append(nextRPC.Control.Ihave, &pb.ControlIHave{TopicID: ihave.TopicID})
+						est += maxFieldOverhead + topicEst
+					}
+					lastIHave := nextRPC.Control.Ihave[len(nextRPC.Control.Ihave)-1]
+					lastIHave.MessageIDs = append(lastIHave.MessageIDs, msgID)
+					est += idEst
 				}
 			}
 		}
@@ -584,11 +588,11 @@ func controlRPCSize(rpc *RPC) int {
 	var size int
 	// Subscriptions are field 1 in pb.RPC (field number < 16).
 	for _, sub := range rpc.Subscriptions {
-		size += pbFieldNumberLT15Size + sizeOfEmbeddedMsg(proto.Size(sub))
+		size += pbFieldNumberLT15Size + protowire.SizeBytes(proto.Size(sub))
 	}
 	// Control is field 3 in pb.RPC (field number < 16).
 	if rpc.Control != nil {
-		size += pbFieldNumberLT15Size + sizeOfEmbeddedMsg(proto.Size(rpc.Control))
+		size += pbFieldNumberLT15Size + protowire.SizeBytes(proto.Size(rpc.Control))
 	}
 	return size
 }
@@ -602,16 +606,9 @@ func controlRPCSize(rpc *RPC) int {
 // concrete implementation of proto.Size(&pb.RPC{})
 const pbFieldNumberLT15Size = 1
 
-func sovRpc(x uint64) (n int) {
-	return (bits.Len64(x) + 6) / 7
-}
-
-func sizeOfEmbeddedMsg(
-	msgSize int,
-) int {
-	prefixSize := sovRpc(uint64(msgSize))
-	return prefixSize + msgSize
-}
+// splitSizeMargin is the largest number of bytes that split keeps free below
+// the size limits when it packs subscriptions and control messages.
+const splitSizeMargin = 10 << 10
 
 type Option func(*PubSub) error
 

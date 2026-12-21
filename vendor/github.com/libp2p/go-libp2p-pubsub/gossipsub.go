@@ -1058,13 +1058,22 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 }
 
 func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.ControlPrune {
+	grafts := ctl.GetGraft()
+	if len(grafts) == 0 {
+		return nil
+	}
+
 	var prune []string
+	var seen map[string]struct{}
+	if len(grafts) > 1 {
+		seen = make(map[string]struct{}, min(len(grafts), len(gs.mesh)))
+	}
 
 	doPX := gs.doPX
 	score := gs.score.Score(p)
 	now := time.Now()
 
-	for _, graft := range ctl.GetGraft() {
+	for _, graft := range grafts {
 		topic := graft.GetTopicID()
 
 		if !gs.p.peerFilter(p, topic) {
@@ -1077,6 +1086,13 @@ func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			doPX = false
 			// spam hardening: ignore GRAFTs for unknown topics
 			continue
+		}
+
+		if seen != nil {
+			if _, dup := seen[topic]; dup {
+				continue
+			}
+			seen[topic] = struct{}{}
 		}
 
 		// check if it is already in the mesh; if so do nothing (we might have concurrent grafting)

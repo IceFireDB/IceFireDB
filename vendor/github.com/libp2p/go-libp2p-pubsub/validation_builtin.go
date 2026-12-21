@@ -45,7 +45,28 @@ func NewBasicSeqnoValidator(meta PeerMetadataStore, logger *slog.Logger) Validat
 	return val.validate
 }
 
+const seqnoLen = 8
+
+func decodeSeqno(b []byte) (uint64, bool) {
+	if len(b) != seqnoLen {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(b), true
+}
+
+func decodeStoredNonce(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, true
+	}
+	return decodeSeqno(b)
+}
+
 func (v *BasicSeqnoValidator) validate(ctx context.Context, _ peer.ID, m *Message) ValidationResult {
+	seqno, ok := decodeSeqno(m.GetSeqno())
+	if !ok {
+		return ValidationIgnore
+	}
+
 	p := m.GetFrom()
 
 	v.mx.RLock()
@@ -57,15 +78,10 @@ func (v *BasicSeqnoValidator) validate(ctx context.Context, _ peer.ID, m *Messag
 		return ValidationIgnore
 	}
 
-	var nonce uint64
-	if len(nonceBytes) > 0 {
-		nonce = binary.BigEndian.Uint64(nonceBytes)
-	}
-
-	var seqno uint64
-	seqnoBytes := m.GetSeqno()
-	if len(seqnoBytes) > 0 {
-		seqno = binary.BigEndian.Uint64(seqnoBytes)
+	nonce, ok := decodeStoredNonce(nonceBytes)
+	if !ok {
+		v.logger.Warn("invalid stored peer nonce length", "peer", p, "len", len(nonceBytes))
+		return ValidationIgnore
 	}
 
 	// compare against the largest seen nonce
@@ -83,8 +99,10 @@ func (v *BasicSeqnoValidator) validate(ctx context.Context, _ peer.ID, m *Messag
 		return ValidationIgnore
 	}
 
-	if len(nonceBytes) > 0 {
-		nonce = binary.BigEndian.Uint64(nonceBytes)
+	nonce, ok = decodeStoredNonce(nonceBytes)
+	if !ok {
+		v.logger.Warn("invalid stored peer nonce length", "peer", p, "len", len(nonceBytes))
+		return ValidationIgnore
 	}
 
 	if seqno <= nonce {
@@ -92,7 +110,7 @@ func (v *BasicSeqnoValidator) validate(ctx context.Context, _ peer.ID, m *Messag
 	}
 
 	// update the nonce
-	nonceBytes = make([]byte, 8)
+	nonceBytes = make([]byte, seqnoLen)
 	binary.BigEndian.PutUint64(nonceBytes, seqno)
 
 	err = v.meta.Put(ctx, p, nonceBytes)

@@ -61,6 +61,7 @@ func (d *Transport) Dial(ctx context.Context, urlStr string, reqHdr http.Header)
 		quicConf = &quic.Config{
 			EnableDatagrams:                  true,
 			EnableStreamResetPartialDelivery: true,
+			RequireStreamCreditRelease:       true,
 		}
 	} else {
 		if !d.QUICConfig.EnableDatagrams {
@@ -69,6 +70,8 @@ func (d *Transport) Dial(ctx context.Context, urlStr string, reqHdr http.Header)
 		if !d.QUICConfig.EnableStreamResetPartialDelivery {
 			return nil, nil, errors.New("webtransport: stream reset partial delivery required, enable it via QUICConfig.EnableStreamResetPartialDelivery")
 		}
+		quicConf = d.QUICConfig.Clone()
+		quicConf.RequireStreamCreditRelease = true
 	}
 
 	tlsConf := d.TLSClientConfig

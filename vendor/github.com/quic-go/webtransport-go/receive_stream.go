@@ -1,6 +1,7 @@
 package webtransport
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ type quicReceiveStream interface {
 	CancelRead(quic.StreamErrorCode)
 	SetReceiveFinalSizeCallback(func(int64))
 	SetReadDeadline(time.Time) error
+	ReleaseStreamCredit()
 }
 
 var (
@@ -36,8 +38,10 @@ type ReceiveStream struct {
 	onClose func() // to remove the stream from the streamsMap
 
 	closeOnce sync.Once
-	closed    chan struct{}
-	closeErr  error
+	// Canceled by closeWithSession and CancelRead.
+	// Read blocked on a WT_SESSION_GONE returns the cause.
+	closeCtx    context.Context
+	closeCancel context.CancelCauseFunc
 
 	deadlineMu       sync.Mutex
 	readDeadline     time.Time
@@ -51,12 +55,14 @@ func newReceiveStream(
 	fc *incomingDataFlowController,
 	onFlowControlError func(error),
 ) *ReceiveStream {
+	closeCtx, closeCancel := context.WithCancelCause(context.Background())
 	s := &ReceiveStream{
 		str:                str,
 		fc:                 fc,
 		bytesRead:          streamHeaderLen,
 		onFlowControlError: onFlowControlError,
-		closed:             make(chan struct{}),
+		closeCtx:           closeCtx,
+		closeCancel:        closeCancel,
 		onClose:            onClose,
 	}
 	if fc != nil {
@@ -141,8 +147,8 @@ func (s *ReceiveStream) handleSessionGoneError() error {
 			}
 		}
 		select {
-		case <-s.closed:
-			return s.closeErr
+		case <-s.closeCtx.Done():
+			return context.Cause(s.closeCtx)
 		case <-timerCh:
 			return os.ErrDeadlineExceeded
 		case <-s.deadlineNotifyCh:
@@ -156,14 +162,15 @@ func (s *ReceiveStream) handleSessionGoneError() error {
 // When called multiple times it is a no-op.
 func (s *ReceiveStream) CancelRead(e StreamErrorCode) {
 	s.str.CancelRead(webtransportCodeToHTTPCode(e))
+	s.closeCancel(&StreamError{ErrorCode: e})
 	s.onClose()
 }
 
 func (s *ReceiveStream) closeWithSession(err error) {
 	s.closeOnce.Do(func() {
-		s.closeErr = err
 		s.str.CancelRead(WTSessionGoneErrorCode)
-		close(s.closed)
+		s.str.ReleaseStreamCredit()
+		s.closeCancel(err)
 	})
 }
 
